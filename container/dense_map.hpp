@@ -862,6 +862,7 @@ public:
                 for (size_t i = 0; i < other.capacity_; ++i) {
                     if (detail::is_full(other.ctrl_[i])) {
                         ctrl_[i] = other.ctrl_[i];
+                        if (i < kGroupWidth) ctrl_[capacity_ + i] = ctrl_[i];
                         AllocTraits::construct(alloc_, slots_ + i, other.slots_[i]);
                     }
                 }
@@ -911,6 +912,7 @@ public:
                 for (size_t i = 0; i < other.capacity_; ++i) {
                     if (detail::is_full(other.ctrl_[i])) {
                         ctrl_[i] = other.ctrl_[i];
+                        if (i < kGroupWidth) ctrl_[capacity_ + i] = ctrl_[i];
                         AllocTraits::construct(alloc_, slots_ + i, other.slots_[i]);
                     }
                 }
@@ -1043,6 +1045,7 @@ public:
                         for (size_t i = 0; i < other.capacity_; ++i) {
                             if (detail::is_full(other.ctrl_[i])) {
                                 ctrl_[i] = other.ctrl_[i];
+                                if (i < kGroupWidth) ctrl_[capacity_ + i] = ctrl_[i];
                                 AllocTraits::construct(alloc_, slots_ + i, other.slots_[i]);
                             }
                         }
