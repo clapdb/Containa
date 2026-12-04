@@ -2686,16 +2686,35 @@ private:
             size_ = 0;
             growth_left_ = capacity_to_growth(capacity_);
 
-            // Reinsert all values (values stay in place!) using ankerl-style
-            for (size_t i = 0; i < old_size; ++i) {
-                const size_t hash = hash_(get_key(values_[i]));
-                auto dist_and_fp = detail::Bucket::make_dist_and_fingerprint(hash);
-                size_t bucket_idx = hash >> shift_;  // HIGH bits for bucket index
-
-                // Robin Hood insertion: place and shift up
-                place_and_shift_up(bucket_idx, dist_and_fp, static_cast<uint32_t>(i));
+            // Values retain their iteration order while the new bucket array is populated.
+            auto reinsert = [&](size_t i, size_t hash) {
+                place_and_shift_up(hash >> shift_, detail::Bucket::make_dist_and_fingerprint(hash),
+                                   static_cast<uint32_t>(i));
                 ++size_;
                 --growth_left_;
+            };
+            size_t i = 0;
+            if constexpr (std::is_void_v<T> && std::is_integral_v<Key> && sizeof(Key) == 8 &&
+                          std::is_same_v<Hash, dense_hash<Key>>) {
+                // In large integer sets most new buckets are cold. Issue their independent
+                // prefetches together before probing them in the original insertion order.
+                constexpr size_t kBatchSize = 64;
+                constexpr size_t kMinPrefetchSize = 32768;
+                if (old_size >= kMinPrefetchSize) {
+                    size_t hashes[kBatchSize];
+                    for (; old_size - i >= kBatchSize; i += kBatchSize) {
+                        for (size_t j = 0; j < kBatchSize; ++j) {
+                            hashes[j] = hash_(get_key(values_[i + j]));
+                            DENSE_MAP_PREFETCH(buckets_ + (hashes[j] >> shift_));
+                        }
+                        for (size_t j = 0; j < kBatchSize; ++j) {
+                            reinsert(i + j, hashes[j]);
+                        }
+                    }
+                }
+            }
+            for (; i < old_size; ++i) {
+                reinsert(i, hash_(get_key(values_[i])));
             }
 
             // Deallocate old buckets
