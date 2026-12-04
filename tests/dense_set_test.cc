@@ -16,6 +16,7 @@
 
 #include "container/dense_set.hpp"
 
+#include <cstdint>
 #include <random>
 #include <string>
 #include <unordered_set>
@@ -312,6 +313,26 @@ TEST_CASE("dense_set::large_scale") {
 
         CHECK_EQ(set.size(), reference.size());
     }
+}
+
+TEST_CASE("dense_set::rehash_large_integer_set") {
+    dense_set<int64_t> set;
+    constexpr int64_t kCount = 65539;
+    for (int64_t key = 0; key < kCount; ++key) {
+        set.insert(-key);
+    }
+
+    auto old_capacity = set.bucket_count();
+    set.reserve(old_capacity * 2);
+    REQUIRE_GT(set.bucket_count(), old_capacity);
+    REQUIRE_EQ(set.size(), kCount);
+    for (int64_t key = 0; key < kCount; ++key) {
+        REQUIRE(set.contains(-key));
+    }
+    CHECK_FALSE(set.insert(-(kCount - 1)).second);
+    CHECK_EQ(set.erase(-(kCount - 1)), 1);
+    CHECK(set.insert(-(kCount - 1)).second);
+    CHECK_EQ(set.size(), kCount);
 }
 
 TEST_CASE("dense_set::rehash") {
