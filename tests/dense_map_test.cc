@@ -196,6 +196,32 @@ private:
 
 }  // namespace
 
+TEST_CASE("dense_map::inline_copy_preserves_wrapped_probe_groups") {
+    struct WrapHash {
+        size_t operator()(uint64_t) const noexcept { return std::numeric_limits<size_t>::max(); }
+    };
+    using Set = dense_set<uint64_t, WrapHash, std::equal_to<>,
+                          std::pmr::polymorphic_allocator<uint64_t>, force_inline_policy>;
+    std::pmr::monotonic_buffer_resource source_resource;
+    std::pmr::monotonic_buffer_resource destination_resource;
+    Set source{std::pmr::polymorphic_allocator<uint64_t>{&source_resource}};
+    source.reserve(24);
+    for (uint64_t value = 0; value < 20; ++value) source.emplace(value);
+    Set copied(source);
+    Set extended(source, std::pmr::polymorphic_allocator<uint64_t>{&destination_resource});
+    Set assigned{std::pmr::polymorphic_allocator<uint64_t>{&destination_resource}};
+    assigned.emplace(99);
+    assigned = source;
+    for (auto* copy : {&copied, &extended, &assigned}) {
+        CHECK(*copy == source);
+        for (uint64_t value = 0; value < 20; ++value) CHECK(copy->contains(value));
+        CHECK_FALSE(copy->contains(99));
+        copy->emplace(100);
+        CHECK(copy->contains(100));
+        CHECK_FALSE(source.contains(100));
+    }
+}
+
 TEST_CASE("dense_map::inline_allocation_failure_preserves_storage") {
     using Set = dense_set<uint64_t, dense_hash<uint64_t>, std::equal_to<>,
                           std::pmr::polymorphic_allocator<uint64_t>, force_inline_policy>;
