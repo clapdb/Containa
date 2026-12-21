@@ -7,6 +7,7 @@ module;
 #include "dense_map.hpp"
 #include "dense_set.hpp"
 #include "bitmap.hpp"
+#include "chunked_vectra.hpp"
 #include "devectra.hpp"
 #include "flat_map.hpp"
 #include "immutable_ordered_multimap.hpp"
@@ -67,6 +68,7 @@ using ::stdb::container::static_bitmap;
 // it on purpose -- but nobody acquires it by writing `import containa;`.
 //
 // The ordinary skiplist_map / skiplist_set below are unrelated to it and are exported normally.
+using ::stdb::container::chunked_vectra;
 using ::stdb::container::devectra;
 using ::stdb::container::flat_hash;
 using ::stdb::container::flat_map;
@@ -132,6 +134,7 @@ using ::stdb::container::swap;
 }  // namespace stdb::container
 
 export namespace stdb::container::detail {
+using ::stdb::container::detail::default_chunk_capacity;
 using ::stdb::container::detail::wyhash;
 }
 
@@ -156,6 +159,7 @@ using ::stdb::pmr::small_vectra;
 // The PMR aliases the newly-included headers define. Declarations in the global module fragment are
 // not visible to importers unless exported, so leaving these out kept `import containa;` narrower than
 // a textual include for exactly these containers.
+using ::stdb::pmr::chunked_vectra;
 using ::stdb::pmr::devectra;
 using ::stdb::pmr::skiplist_map;
 using ::stdb::pmr::skiplist_set;

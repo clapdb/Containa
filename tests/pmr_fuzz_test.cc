@@ -27,6 +27,7 @@
  */
 
 #include "container/btree_map.hpp"
+#include "container/chunked_vectra.hpp"
 #include "container/concurrent_skiplist.hpp"
 #include "container/dense_map.hpp"
 #include "container/devectra.hpp"
@@ -838,6 +839,55 @@ TEST_CASE("pmr_fuzz::large_scale") {
 
         CHECK(resource.balanced());
     }
+
+    SUBCASE("chunked_vectra PMR fuzz") {
+        TrackingMemoryResource resource;
+        using Alloc = std::pmr::polymorphic_allocator<std::string>;
+        Alloc alloc(&resource);
+        FuzzRng rng(12807);
+
+        {
+            chunked_vectra<std::string, 32, Alloc> vec(alloc);
+            std::vector<std::string> reference;
+
+            for (int i = 0; i < 4000; ++i) {
+                int op = rng.randint(0, 99);
+                if (op < 55) {
+                    std::string s = rng.randstring(rng.randsize(1, 40));
+                    vec.push_back(s);
+                    reference.push_back(std::move(s));
+                } else if (op < 70 && !reference.empty()) {
+                    vec.pop_back();
+                    reference.pop_back();
+                } else if (op < 82) {
+                    size_t pos = reference.empty() ? 0 : rng.randsize(0, reference.size());
+                    std::string s = rng.randstring(rng.randsize(1, 24));
+                    vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(pos), s);
+                    reference.insert(reference.begin() + static_cast<std::ptrdiff_t>(pos), std::move(s));
+                } else if (op < 92 && !reference.empty()) {
+                    size_t pos = rng.randsize(0, reference.size() - 1);
+                    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(pos));
+                    reference.erase(reference.begin() + static_cast<std::ptrdiff_t>(pos));
+                } else if (!reference.empty()) {
+                    size_t n = rng.randsize(0, reference.size());
+                    vec.truncate(n);
+                    reference.resize(n);
+                }
+            }
+
+            CHECK_EQ(vec.size(), reference.size());
+            for (size_t i = 0; i < reference.size(); ++i) {
+                CHECK_EQ(vec[i], reference[i]);
+            }
+
+            auto copy_vec = vec;
+            CHECK(copy_vec == vec);
+            vec.shrink_to_fit();
+            CHECK(copy_vec == vec);
+        }
+
+        CHECK(resource.balanced());
+    }
 }
 
 // ============================================================================
@@ -944,6 +994,55 @@ TEST_CASE("pmr_fuzz::edge_cases") {
                 map.erase(42);
                 CHECK(map.empty());
             }
+        }
+
+        CHECK(resource.balanced());
+    }
+
+    SUBCASE("chunked_vectra PMR fuzz") {
+        TrackingMemoryResource resource;
+        using Alloc = std::pmr::polymorphic_allocator<std::string>;
+        Alloc alloc(&resource);
+        FuzzRng rng(12807);
+
+        {
+            chunked_vectra<std::string, 32, Alloc> vec(alloc);
+            std::vector<std::string> reference;
+
+            for (int i = 0; i < 4000; ++i) {
+                int op = rng.randint(0, 99);
+                if (op < 55) {
+                    std::string s = rng.randstring(rng.randsize(1, 40));
+                    vec.push_back(s);
+                    reference.push_back(std::move(s));
+                } else if (op < 70 && !reference.empty()) {
+                    vec.pop_back();
+                    reference.pop_back();
+                } else if (op < 82) {
+                    size_t pos = reference.empty() ? 0 : rng.randsize(0, reference.size());
+                    std::string s = rng.randstring(rng.randsize(1, 24));
+                    vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(pos), s);
+                    reference.insert(reference.begin() + static_cast<std::ptrdiff_t>(pos), std::move(s));
+                } else if (op < 92 && !reference.empty()) {
+                    size_t pos = rng.randsize(0, reference.size() - 1);
+                    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(pos));
+                    reference.erase(reference.begin() + static_cast<std::ptrdiff_t>(pos));
+                } else if (!reference.empty()) {
+                    size_t n = rng.randsize(0, reference.size());
+                    vec.truncate(n);
+                    reference.resize(n);
+                }
+            }
+
+            CHECK_EQ(vec.size(), reference.size());
+            for (size_t i = 0; i < reference.size(); ++i) {
+                CHECK_EQ(vec[i], reference[i]);
+            }
+
+            auto copy_vec = vec;
+            CHECK(copy_vec == vec);
+            vec.shrink_to_fit();
+            CHECK(copy_vec == vec);
         }
 
         CHECK(resource.balanced());
