@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <numeric>
@@ -112,6 +113,26 @@ struct alignas(64) OverAligned64
     auto operator==(const OverAligned64&) const -> bool = default;
 };
 
+struct Mod10Int
+{
+    int v = 0;
+
+    friend auto operator==(const Mod10Int& a, const Mod10Int& b) noexcept -> bool { return (a.v % 10) == (b.v % 10); }
+};
+static_assert(std::has_unique_object_representations_v<Mod10Int>);
+
+enum class Mod2Enum : int
+{
+    Zero = 0,
+    One = 1,
+    Two = 2,
+};
+static_assert(std::has_unique_object_representations_v<Mod2Enum>);
+
+constexpr auto operator==(Mod2Enum a, Mod2Enum b) noexcept -> bool {
+    return (static_cast<int>(a) % 2) == (static_cast<int>(b) % 2);
+}
+
 class CountingResource : public std::pmr::memory_resource
 {
    public:
@@ -120,6 +141,7 @@ class CountingResource : public std::pmr::memory_resource
     size_t bytes_allocated = 0;
     size_t bytes_deallocated = 0;
     size_t max_single_alloc = 0;
+    bool fail_allocations = false;
 
     [[nodiscard]] auto balanced() const -> bool {
         return alloc_count == dealloc_count && bytes_allocated == bytes_deallocated;
@@ -127,6 +149,9 @@ class CountingResource : public std::pmr::memory_resource
 
    protected:
     auto do_allocate(size_t bytes, size_t alignment) -> void* override {
+        if (fail_allocations) {
+            throw std::bad_alloc();
+        }
         ++alloc_count;
         bytes_allocated += bytes;
         max_single_alloc = std::max(max_single_alloc, bytes);
@@ -481,6 +506,75 @@ TEST_CASE("chunked_vectra::exception_safety") {
         }
     }
     CHECK_EQ(TrackedObj::s_live, 0);
+
+    SUBCASE("shrink_to_fit bad_alloc syncs tail cursor before subsequent push_back") {
+        CountingResource res;
+        {
+            stdb::pmr::chunked_vectra<int, 4> v(&res);
+            v.resize(4);
+            v[0] = 10;
+            v[1] = 20;
+            v[2] = 30;
+            v[3] = 40;
+            v.reserve(12);
+            CHECK_EQ(v.size(), 4);
+            CHECK_EQ(v.allocated_chunk_count(), 3);
+
+            res.fail_allocations = true;
+            CHECK_THROWS_AS(v.shrink_to_fit(), std::bad_alloc);
+            res.fail_allocations = false;
+
+            CHECK_EQ(v.size(), 4);
+            CHECK_EQ(v.allocated_chunk_count(), 1);
+            v.push_back(50);
+            v.push_back(60);
+            CHECK_EQ(v.size(), 6);
+            CHECK_EQ(v[0], 10);
+            CHECK_EQ(v[3], 40);
+            CHECK_EQ(v[4], 50);
+            CHECK_EQ(v[5], 60);
+        }
+        CHECK(res.balanced());
+    }
+
+    SUBCASE("bulk growth guards against size_t overflow") {
+        constexpr size_t kMax = std::numeric_limits<size_t>::max();
+        chunked_vectra<int, 4> v{1};
+
+        CHECK_THROWS_AS(v.append_fill(kMax, 2), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.resize(kMax), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.resize(kMax, 2), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.insert(v.begin(), kMax, 2), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.insert(v.end(), kMax, 2), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.assign(kMax, 2), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        CHECK_THROWS_AS(v.reserve(v.max_size() + 1), std::length_error);
+        CHECK_EQ(v.size(), 1);
+        CHECK_EQ(v[0], 1);
+
+        // Non-trivial element path (else branch in shift_right_and_insert_fill)
+        chunked_vectra<std::string, 4> vs{"keep"};
+        CHECK_THROWS_AS(vs.insert(vs.begin(), kMax, "overflow"), std::length_error);
+        CHECK_EQ(vs.size(), 1);
+        CHECK_EQ(vs[0], "keep");
+    }
 }
 
 TEST_CASE("chunked_vectra::comparisons_and_swap") {
@@ -497,6 +591,26 @@ TEST_CASE("chunked_vectra::comparisons_and_swap") {
     std::swap(a, b);
     CHECK_EQ(a[4], 6);
     CHECK_EQ(b[4], 5);
+
+    // Custom operator== on padding-free user struct and enum must not be bypassed by memcmp.
+    CHECK(chunked_vectra<Mod10Int, 4>{Mod10Int{1}} == chunked_vectra<Mod10Int, 4>{Mod10Int{11}});
+    chunked_vectra<Mod10Int, 4> m1{Mod10Int{1}, Mod10Int{2}, Mod10Int{3}, Mod10Int{4}, Mod10Int{5}};
+    chunked_vectra<Mod10Int, 4> m2{Mod10Int{11}, Mod10Int{22}, Mod10Int{33}, Mod10Int{44}, Mod10Int{55}};
+    CHECK(m1 == m2);
+    m2[4] = Mod10Int{56};
+    CHECK(m1 != m2);
+
+    CHECK(chunked_vectra<Mod2Enum, 4>{Mod2Enum::Zero} == chunked_vectra<Mod2Enum, 4>{Mod2Enum::Two});
+    CHECK(chunked_vectra<Mod2Enum, 4>{Mod2Enum::Zero} != chunked_vectra<Mod2Enum, 4>{Mod2Enum::One});
+
+    // Pointer fast path still works cleanly.
+    int x = 1;
+    int y = 2;
+    chunked_vectra<int*, 4> p1{&x, &y};
+    chunked_vectra<int*, 4> p2{&x, &y};
+    chunked_vectra<int*, 4> p3{&y, &x};
+    CHECK(p1 == p2);
+    CHECK(p1 != p3);
 }
 
 TEST_CASE("chunked_vectra::pmr_allocator_and_bounded_allocations") {

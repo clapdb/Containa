@@ -119,6 +119,9 @@ class chunked_vectra
         if (count == 0) {
             return 0;
         }
+        if constexpr (kChunkShift == 0) {
+            return count;
+        }
         return ((count - 1) >> kChunkShift) + 1;
     }
 
@@ -147,9 +150,13 @@ class chunked_vectra
         if (min_chunks <= _chunks_cap) {
             return;
         }
-        size_type new_cap = _chunks_cap == 0 ? kMinDirCapacity : _chunks_cap;
+        const size_type max_dir = max_chunks();
+        if (min_chunks > max_dir) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
+        size_type new_cap = _chunks_cap == 0 ? std::min(kMinDirCapacity, max_dir) : _chunks_cap;
         while (new_cap < min_chunks) {
-            if (new_cap > max_chunks() / 2) {
+            if (new_cap > max_dir / 2) {
                 new_cap = min_chunks;
                 break;
             }
@@ -186,6 +193,9 @@ class chunked_vectra
     }
 
     [[gnu::noinline]] void prepare_tail_for_push() {
+        if (_size >= max_size()) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
         const size_type c = chunk_of(_size);
         if (c == _chunk_count) {
             allocate_one_chunk();
@@ -196,6 +206,9 @@ class chunked_vectra
     }
 
     void allocate_one_chunk() {
+        if (_chunk_count >= max_chunks()) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
         if (_chunk_count == _chunks_cap) {
             ensure_dir_capacity(_chunk_count + 1);
         }
@@ -220,10 +233,19 @@ class chunked_vectra
         }
     }
 
+    void ensure_additional_capacity(size_type additional) {
+        if (additional > max_size() - _size) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
+        ensure_capacity_for(_size + additional);
+    }
+
     [[nodiscard]] auto max_chunks() const noexcept -> size_type {
         const size_type alloc_max = AllocTraits::max_size(_alloc);
         const size_type capped = std::min(kFastVectorMaxSize, alloc_max);
-        return capped >> kChunkShift;
+        const PtrAlloc ptr_alloc(_alloc);
+        const size_type dir_max = PtrAllocTraits::max_size(ptr_alloc);
+        return std::min(capped >> kChunkShift, dir_max);
     }
 
     void destroy_elements_from(size_type new_size) noexcept {
@@ -277,7 +299,7 @@ class chunked_vectra
             return;
         }
         TailSyncGuard tail_guard{this};
-        ensure_capacity_for(_size + count);
+        ensure_additional_capacity(count);
         size_type remaining = count;
         while (remaining > 0) {
             const size_type c = chunk_of(_size);
@@ -302,11 +324,15 @@ class chunked_vectra
     // Returns the old size prior to shifting.
     // Precondition: count > 0 and index < _size.
     void shift_right_and_insert_fill(size_type index, size_type count, const T& value) {
+        if (count > max_size() - _size) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
         // Copy value first in case `value` aliases an element in *this.
         T local_value(value);
         const size_type old_size = _size;
         const size_type tail_len = old_size - index;
-        ensure_capacity_for(old_size + count);
+        TailSyncGuard tail_guard{this};
+        ensure_additional_capacity(count);
 
         // Extend size step-by-step by moving/copying into uninitialized tail slots first,
         // then moving overlapping slots, then filling [index, index + count).
@@ -337,7 +363,6 @@ class chunked_vectra
                 filled += step;
             }
             _size = old_size + count;
-            sync_tail_cursor();
         } else {
             // Exception-safe general path: append `count` copies at back, then rotate [index, old_size, new_size).
             append_fill(count, local_value);
@@ -583,6 +608,7 @@ class chunked_vectra
         }
         clear();
         if (other._size > 0) {
+            TailSyncGuard tail_guard{this};
             ensure_capacity_for(other._size);
             const size_type active = other.chunk_count();
             for (size_type c = 0; c < active; ++c) {
@@ -628,6 +654,7 @@ class chunked_vectra
         } else {
             clear();
             if (other._size > 0) {
+                TailSyncGuard tail_guard{this};
                 ensure_capacity_for(other._size);
                 const size_type active = other.chunk_count();
                 for (size_type c = 0; c < active; ++c) {
@@ -647,6 +674,9 @@ class chunked_vectra
     }
 
     void assign(size_type count, const T& value) {
+        if (count > max_size()) {
+            throw std::length_error("chunked_vectra capacity overflow");
+        }
         // Copy first in case `value` aliases an element inside *this.
         T local_value(value);
         clear();
@@ -828,16 +858,15 @@ class chunked_vectra
         return _chunk_count << kChunkShift;
     }
 
-    [[nodiscard]] auto max_size() const noexcept -> size_type {
-        return std::min(kFastVectorMaxSize, AllocTraits::max_size(_alloc));
-    }
+    [[nodiscard]] auto max_size() const noexcept -> size_type { return max_chunks() << kChunkShift; }
 
     void reserve(size_type new_cap) {
+        TailSyncGuard tail_guard{this};
         ensure_capacity_for(new_cap);
-        sync_tail_cursor();
     }
 
     void shrink_to_fit() {
+        TailSyncGuard tail_guard{this};
         const size_type active = chunk_count();
         while (_chunk_count > active) {
             AllocTraits::deallocate(_alloc, _chunks[_chunk_count - 1], kChunkCapacity);
@@ -850,8 +879,6 @@ class chunked_vectra
                 _chunks = nullptr;
                 _chunks_cap = 0;
             }
-            _tail_cur = nullptr;
-            _tail_end = nullptr;
             return;
         }
         if (_chunks_cap > _chunk_count) {
@@ -862,7 +889,6 @@ class chunked_vectra
             _chunks = shrunk;
             _chunks_cap = _chunk_count;
         }
-        sync_tail_cursor();
     }
 
     // =========================================================================
@@ -910,7 +936,7 @@ class chunked_vectra
             return;
         }
         TailSyncGuard tail_guard{this};
-        ensure_capacity_for(_size + src.size());
+        ensure_additional_capacity(src.size());
         const T* cur = src.data();
         size_type remaining = src.size();
         while (remaining > 0) {
@@ -938,7 +964,7 @@ class chunked_vectra
             return;
         }
         TailSyncGuard tail_guard{this};
-        ensure_capacity_for(_size + count);
+        ensure_additional_capacity(count);
         size_type remaining = count;
         while (remaining > 0) {
             const size_type c = chunk_of(_size);
@@ -971,7 +997,10 @@ class chunked_vectra
         }
         if constexpr (std::forward_iterator<InputIt>) {
             const auto dist = static_cast<size_type>(std::distance(first, last));
-            ensure_capacity_for(_size + dist);
+            if (dist > 0) {
+                TailSyncGuard tail_guard{this};
+                ensure_additional_capacity(dist);
+            }
         }
         for (; first != last; ++first) {
             emplace_back(*first);
@@ -1135,13 +1164,13 @@ template <typename T, std::size_t ChunkCapacity, typename Alloc>
     for (std::size_t c = 0; c < active; ++c) {
         const auto lspan = lhs.chunk_span(c);
         const auto rspan = rhs.chunk_span(c);
-        if constexpr (std::has_unique_object_representations_v<T>) {
+        if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
             if (std::memcmp(lspan.data(), rspan.data(), lspan.size() * sizeof(T)) != 0) {
                 return false;
             }
         } else {
             for (std::size_t i = 0; i < lspan.size(); ++i) {
-                if (lspan[i] != rspan[i]) {
+                if (!(lspan[i] == rspan[i])) {
                     return false;
                 }
             }
