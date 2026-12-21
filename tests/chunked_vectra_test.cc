@@ -148,6 +148,51 @@ struct NonComparable
 };
 static_assert(!std::three_way_comparable<chunked_vectra<NonComparable, 4>>);
 
+struct HookCounts
+{
+    size_t construct_count = 0;
+    size_t destroy_count = 0;
+};
+
+template <typename T>
+class CountingHookAllocator
+{
+   public:
+    using value_type = T;
+
+    HookCounts* counts = nullptr;
+
+    CountingHookAllocator() noexcept = default;
+    explicit CountingHookAllocator(HookCounts* c) noexcept : counts(c) {}
+
+    template <typename U>
+    CountingHookAllocator(const CountingHookAllocator<U>& other) noexcept : counts(other.counts) {}
+
+    [[nodiscard]] auto allocate(size_t n) -> T* { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+
+    template <typename U, typename... Args>
+    void construct(U* p, Args&&... args) {
+        if (counts != nullptr) {
+            ++counts->construct_count;
+        }
+        std::construct_at(p, std::forward<Args>(args)...);
+    }
+
+    template <typename U>
+    void destroy(U* p) noexcept {
+        if (counts != nullptr) {
+            ++counts->destroy_count;
+        }
+        std::destroy_at(p);
+    }
+
+    template <typename U>
+    auto operator==(const CountingHookAllocator<U>& other) const noexcept -> bool {
+        return counts == other.counts;
+    }
+};
+
 class CountingResource : public std::pmr::memory_resource
 {
    public:
@@ -732,6 +777,51 @@ TEST_CASE("chunked_vectra::pmr_allocator_and_bounded_allocations") {
     }
     CHECK(r1.balanced());
     CHECK(r2.balanced());
+}
+
+TEST_CASE("chunked_vectra::custom_allocator_construct_destroy_hooks") {
+    HookCounts counts;
+    CountingHookAllocator<int> alloc(&counts);
+    {
+        chunked_vectra<int, 4, CountingHookAllocator<int>> v(alloc);
+
+        v.resize(3);
+        CHECK_EQ(counts.construct_count, 3);
+        CHECK_EQ(counts.destroy_count, 0);
+
+        v.truncate(1);
+        CHECK_EQ(counts.destroy_count, 2);
+
+        v.clear();
+        CHECK_EQ(counts.construct_count, 3);
+        CHECK_EQ(counts.destroy_count, 3);
+
+        v.push_back(10);
+        v.emplace_back(20);
+        const std::array<int, 5> batch{1, 2, 3, 4, 5};
+        v.append_span(batch);
+        v.append_fill(3, 99);
+        CHECK_EQ(v.size(), 10);
+        CHECK_EQ(counts.construct_count - counts.destroy_count, v.size());
+
+        v.insert(v.begin() + 2, 2, 77);
+        CHECK_EQ(v.size(), 12);
+        CHECK_EQ(counts.construct_count - counts.destroy_count, v.size());
+
+        v.erase(v.begin() + 1, v.begin() + 5);
+        CHECK_EQ(v.size(), 8);
+        CHECK_EQ(counts.construct_count - counts.destroy_count, v.size());
+
+        v.pop_back();
+        CHECK_EQ(v.size(), 7);
+        CHECK_EQ(counts.construct_count - counts.destroy_count, v.size());
+
+        v.resize(2);
+        CHECK_EQ(v.size(), 2);
+        CHECK_EQ(counts.construct_count - counts.destroy_count, v.size());
+    }
+    CHECK_GT(counts.construct_count, 0);
+    CHECK_EQ(counts.construct_count, counts.destroy_count);
 }
 
 TEST_CASE("chunked_vectra::differential_fuzz_vs_std_vector") {

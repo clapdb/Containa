@@ -276,7 +276,8 @@ class chunked_vectra
     }
 
     void destroy_elements_from(size_type new_size) noexcept {
-        if constexpr (NeedsCleanUp<T>) {
+        if constexpr (NeedsCleanUp<T> || (!std::is_same_v<Alloc, std::allocator<T>> &&
+                                          !std::is_same_v<Alloc, std::pmr::polymorphic_allocator<T>>)) {
             while (_size > new_size) {
                 const size_type last_idx = _size - 1;
                 const size_type c = chunk_of(last_idx);
