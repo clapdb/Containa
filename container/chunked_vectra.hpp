@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <bit>
 #include <compare>
+#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
@@ -47,6 +48,32 @@ constexpr auto default_chunk_capacity(std::size_t elem_size) noexcept -> std::si
     }
     return std::bit_floor(kTargetChunkBytes / elem_size);
 }
+
+struct synth_three_way
+{
+    template <typename T, typename U>
+    [[nodiscard]] constexpr auto operator()(const T& lhs, const U& rhs) const
+    requires requires {
+        { lhs < rhs } -> std::convertible_to<bool>;
+        { rhs < lhs } -> std::convertible_to<bool>;
+    }
+    {
+        if constexpr (std::three_way_comparable_with<T, U>) {
+            return lhs <=> rhs;
+        } else {
+            if (lhs < rhs) {
+                return std::weak_ordering::less;
+            }
+            if (rhs < lhs) {
+                return std::weak_ordering::greater;
+            }
+            return std::weak_ordering::equivalent;
+        }
+    }
+};
+
+template <typename T, typename U = T>
+using synth_three_way_result = decltype(synth_three_way{}(std::declval<const T&>(), std::declval<const U&>()));
 
 }  // namespace detail
 
@@ -1181,18 +1208,16 @@ template <typename T, std::size_t ChunkCapacity, typename Alloc>
 
 template <typename T, std::size_t ChunkCapacity, typename Alloc>
 [[nodiscard]] auto operator<=>(const chunked_vectra<T, ChunkCapacity, Alloc>& lhs,
-                               const chunked_vectra<T, ChunkCapacity, Alloc>& rhs) -> std::strong_ordering {
+                               const chunked_vectra<T, ChunkCapacity, Alloc>& rhs)
+  -> detail::synth_three_way_result<T> {
     const std::size_t min_size = std::min(lhs.size(), rhs.size());
     const std::size_t full_chunks = min_size >> chunked_vectra<T, ChunkCapacity, Alloc>::kChunkShift;
     for (std::size_t c = 0; c < full_chunks; ++c) {
         const auto lspan = lhs.chunk_span(c);
         const auto rspan = rhs.chunk_span(c);
         for (std::size_t i = 0; i < lspan.size(); ++i) {
-            if (lspan[i] < rspan[i]) {
-                return std::strong_ordering::less;
-            }
-            if (rspan[i] < lspan[i]) {
-                return std::strong_ordering::greater;
+            if (auto cmp = detail::synth_three_way{}(lspan[i], rspan[i]); cmp != 0) {
+                return cmp;
             }
         }
     }
@@ -1201,11 +1226,8 @@ template <typename T, std::size_t ChunkCapacity, typename Alloc>
         const auto lspan = lhs.chunk_span(full_chunks);
         const auto rspan = rhs.chunk_span(full_chunks);
         for (std::size_t i = 0; i < rem; ++i) {
-            if (lspan[i] < rspan[i]) {
-                return std::strong_ordering::less;
-            }
-            if (rspan[i] < lspan[i]) {
-                return std::strong_ordering::greater;
+            if (auto cmp = detail::synth_three_way{}(lspan[i], rspan[i]); cmp != 0) {
+                return cmp;
             }
         }
     }

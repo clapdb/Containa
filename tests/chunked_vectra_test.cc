@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
+#include <concepts>
 #include <cstdint>
 #include <deque>
 #include <iterator>
@@ -132,6 +134,19 @@ static_assert(std::has_unique_object_representations_v<Mod2Enum>);
 constexpr auto operator==(Mod2Enum a, Mod2Enum b) noexcept -> bool {
     return (static_cast<int>(a) % 2) == (static_cast<int>(b) % 2);
 }
+
+struct LegacyLessOnly
+{
+    int v = 0;
+
+    friend auto operator<(const LegacyLessOnly& a, const LegacyLessOnly& b) noexcept -> bool { return a.v < b.v; }
+};
+
+struct NonComparable
+{
+    int v = 0;
+};
+static_assert(!std::three_way_comparable<chunked_vectra<NonComparable, 4>>);
 
 class CountingResource : public std::pmr::memory_resource
 {
@@ -611,6 +626,80 @@ TEST_CASE("chunked_vectra::comparisons_and_swap") {
     chunked_vectra<int*, 4> p3{&y, &x};
     CHECK(p1 == p2);
     CHECK(p1 != p3);
+
+    // Comparison category propagation: int -> strong_ordering.
+    static_assert(std::same_as<decltype(a <=> b), std::strong_ordering>);
+    CHECK_EQ(a <=> a, std::strong_ordering::equal);
+
+    // Floating-point partial_ordering and NaN unordered semantics.
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    chunked_vectra<double, 4> d_nan{kNaN};
+    chunked_vectra<double, 4> d_zero{0.0};
+    chunked_vectra<double, 4> d_neg_zero{-0.0};
+    static_assert(std::same_as<decltype(d_nan <=> d_zero), std::partial_ordering>);
+
+    // NaN vs 0.0
+    CHECK_EQ(d_nan <=> d_zero, std::partial_ordering::unordered);
+    CHECK_FALSE(d_nan < d_zero);
+    CHECK_FALSE(d_nan <= d_zero);
+    CHECK_FALSE(d_nan > d_zero);
+    CHECK_FALSE(d_nan >= d_zero);
+    CHECK(d_nan != d_zero);
+
+    // NaN vs NaN
+    CHECK_EQ(d_nan <=> d_nan, std::partial_ordering::unordered);
+    CHECK_FALSE(d_nan < d_nan);
+    CHECK_FALSE(d_nan <= d_nan);
+    CHECK_FALSE(d_nan > d_nan);
+    CHECK_FALSE(d_nan >= d_nan);
+    CHECK(d_nan != d_nan);
+
+    // -0.0 vs +0.0
+    CHECK_EQ(d_neg_zero <=> d_zero, std::partial_ordering::equivalent);
+    CHECK(d_neg_zero == d_zero);
+    CHECK(d_neg_zero <= d_zero);
+    CHECK(d_neg_zero >= d_zero);
+    CHECK_FALSE(d_neg_zero < d_zero);
+    CHECK_FALSE(d_neg_zero > d_zero);
+
+    // Multi-chunk floats with NaN in chunk 2 (remainder chunk, index 8)
+    chunked_vectra<double, 4> mc_nan_rem{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, kNaN};
+    chunked_vectra<double, 4> mc_ok_rem{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0};
+    CHECK_EQ(mc_nan_rem <=> mc_ok_rem, std::partial_ordering::unordered);
+    CHECK_FALSE(mc_nan_rem < mc_ok_rem);
+    CHECK_FALSE(mc_nan_rem <= mc_ok_rem);
+    CHECK_FALSE(mc_nan_rem > mc_ok_rem);
+    CHECK_FALSE(mc_nan_rem >= mc_ok_rem);
+    CHECK(mc_nan_rem != mc_ok_rem);
+
+    // Multi-chunk floats with NaN in full chunk 2 (index 9 of 12)
+    chunked_vectra<double, 4> mc_nan_full{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, kNaN, 11.0, 12.0};
+    chunked_vectra<double, 4> mc_ok_full{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0};
+    CHECK_EQ(mc_nan_full <=> mc_ok_full, std::partial_ordering::unordered);
+    CHECK_FALSE(mc_nan_full < mc_ok_full);
+    CHECK_FALSE(mc_nan_full <= mc_ok_full);
+    CHECK_FALSE(mc_nan_full > mc_ok_full);
+    CHECK_FALSE(mc_nan_full >= mc_ok_full);
+    CHECK(mc_nan_full != mc_ok_full);
+
+    // Legacy struct defining only operator< yields std::weak_ordering.
+    chunked_vectra<LegacyLessOnly, 4> l1{LegacyLessOnly{1}, LegacyLessOnly{2}, LegacyLessOnly{3}, LegacyLessOnly{4},
+                                         LegacyLessOnly{5}};
+    chunked_vectra<LegacyLessOnly, 4> l2{LegacyLessOnly{1}, LegacyLessOnly{2}, LegacyLessOnly{3}, LegacyLessOnly{4},
+                                         LegacyLessOnly{5}};
+    chunked_vectra<LegacyLessOnly, 4> l3{LegacyLessOnly{1}, LegacyLessOnly{2}, LegacyLessOnly{3}, LegacyLessOnly{4},
+                                         LegacyLessOnly{6}};
+    chunked_vectra<LegacyLessOnly, 4> l4{LegacyLessOnly{1}, LegacyLessOnly{2}, LegacyLessOnly{3}, LegacyLessOnly{4}};
+    static_assert(std::same_as<decltype(l1 <=> l2), std::weak_ordering>);
+    CHECK_EQ(l1 <=> l2, std::weak_ordering::equivalent);
+    CHECK_EQ(l1 <=> l3, std::weak_ordering::less);
+    CHECK_EQ(l3 <=> l1, std::weak_ordering::greater);
+    CHECK_EQ(l4 <=> l1, std::weak_ordering::less);
+    CHECK_EQ(l1 <=> l4, std::weak_ordering::greater);
+    CHECK(l1 < l3);
+    CHECK(l1 <= l2);
+    CHECK(l3 > l1);
+    CHECK(l1 >= l2);
 }
 
 TEST_CASE("chunked_vectra::pmr_allocator_and_bounded_allocations") {

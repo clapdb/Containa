@@ -135,6 +135,8 @@ using ::stdb::container::swap;
 
 export namespace stdb::container::detail {
 using ::stdb::container::detail::default_chunk_capacity;
+using ::stdb::container::detail::synth_three_way;
+using ::stdb::container::detail::synth_three_way_result;
 using ::stdb::container::detail::wyhash;
 }
 
