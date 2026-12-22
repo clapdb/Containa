@@ -39,6 +39,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "safecpp_containa.hpp"
+
 // SIMD support detection
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -1527,7 +1529,7 @@ public:
     U& at(const Key& key) {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("dense_map::at: key not found");
+            CONTAINA_THROW_OUT_OF_RANGE("dense_map::at: key not found");
         }
         return it->second;
     }
@@ -1536,7 +1538,7 @@ public:
     const U& at(const Key& key) const {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("dense_map::at: key not found");
+            CONTAINA_THROW_OUT_OF_RANGE("dense_map::at: key not found");
         }
         return it->second;
     }
@@ -1627,7 +1629,7 @@ public:
     void rehash(size_type count) {
         auto min_size = required_bucket_capacity(size_);
         if (!min_size) {
-            throw std::length_error("dense_map::rehash: entry count is too large");
+            CONTAINA_THROW_LENGTH_ERROR("dense_map::rehash: entry count is too large");
         }
         count = std::max({count, *min_size, kMinCapacity});
         count = normalize_capacity(count);
@@ -1639,7 +1641,7 @@ public:
     void reserve(size_type count) {
         auto required = required_bucket_capacity(count);
         if (!required) {
-            throw std::length_error("dense_map::reserve: entry count is too large");
+            CONTAINA_THROW_LENGTH_ERROR("dense_map::reserve: entry count is too large");
         }
         if (*required > capacity_) {
             rehash(*required);
@@ -1650,7 +1652,7 @@ public:
     // trades memory for stable value addresses while inserting up to count elements.
     void reserve_values(size_type count) {
         if (count > kMaxEntryCount) {
-            throw std::length_error("dense_map::reserve_values: entry count is too large");
+            CONTAINA_THROW_LENGTH_ERROR("dense_map::reserve_values: entry count is too large");
         }
         if constexpr (!kUseInline) {
             if (count > values_capacity_) {
@@ -1669,17 +1671,19 @@ public:
 private:
     // Round up to power of 2, minimum kGroupWidth
     static std::optional<size_type> checked_add(size_type lhs, size_type rhs) noexcept {
-        if (rhs > std::numeric_limits<size_type>::max() - lhs) {
+        size_type out = 0;
+        if (!safe::checked_add_size(lhs, rhs, &out)) {
             return std::nullopt;
         }
-        return lhs + rhs;
+        return out;
     }
 
     static std::optional<size_type> checked_multiply(size_type lhs, size_type rhs) noexcept {
-        if (lhs != 0 && rhs > std::numeric_limits<size_type>::max() / lhs) {
+        size_type out = 0;
+        if (!safe::checked_mul_size(lhs, rhs, &out)) {
             return std::nullopt;
         }
-        return lhs * rhs;
+        return out;
     }
 
     static std::optional<size_type> try_normalize_capacity(size_type n) noexcept {
@@ -1786,7 +1790,7 @@ private:
     static size_t normalize_capacity(size_t n) {
         auto normalized = try_normalize_capacity(n);
         if (!normalized) {
-            throw std::length_error("dense_map: capacity is too large");
+            CONTAINA_THROW_LENGTH_ERROR("dense_map: capacity is too large");
         }
         return *normalized;
     }
@@ -1805,17 +1809,23 @@ private:
         if constexpr (kUseInline) {
             // Publish the new storage only after both allocations succeed. This also leaves
             // a default-constructed table usable after its first insertion fails.
+            const size_t ctrl_len = safe::checked_add_or_trap(
+                safe::checked_add_or_trap(cap, kGroupWidth), 1);
             CtrlAlloc ctrl_alloc(alloc_);
             auto* new_ctrl = std::allocator_traits<CtrlAlloc>::allocate(
-                ctrl_alloc, cap + kGroupWidth + 1);
+                ctrl_alloc, ctrl_len);
             SlotAlloc slot_alloc(alloc_);
             value_type* new_slots;
+#if defined(__cpp_exceptions)
             try {
                 new_slots = std::allocator_traits<SlotAlloc>::allocate(slot_alloc, cap);
             } catch (...) {
-                std::allocator_traits<CtrlAlloc>::deallocate(ctrl_alloc, new_ctrl, cap + kGroupWidth + 1);
+                std::allocator_traits<CtrlAlloc>::deallocate(ctrl_alloc, new_ctrl, ctrl_len);
                 throw;
             }
+#else
+            new_slots = std::allocator_traits<SlotAlloc>::allocate(slot_alloc, cap);
+#endif
             std::memset(new_ctrl, static_cast<int>(detail::kEmpty), cap + kGroupWidth);
             new_ctrl[cap + kGroupWidth] = detail::kSentinel;
             ctrl_ = new_ctrl;
@@ -1831,7 +1841,7 @@ private:
             BucketAlloc bucket_alloc(alloc_);
             buckets_ = std::allocator_traits<BucketAlloc>::allocate(bucket_alloc, cap);
             // Initialize all buckets as empty (Bucket is trivially copyable, set_empty() zeros both fields)
-            std::memset(buckets_, 0, cap * sizeof(detail::Bucket));
+            std::memset(buckets_, 0, safe::checked_byte_size<detail::Bucket>(cap));
 
             // Reuse a value array reserved before the first bucket allocation. Otherwise emplace() after
             // reserve_values() would orphan that allocation when initialize() creates the first buckets.
@@ -2417,7 +2427,7 @@ private:
                                  ? std::optional<size_t>{size_t{8}}
                                  : checked_multiply(values_capacity_, 2);
         if (!growth_capacity) {
-            throw std::length_error("dense_map::reserve_values: value capacity is too large");
+            CONTAINA_THROW_LENGTH_ERROR("dense_map::reserve_values: value capacity is too large");
         }
         size_t new_capacity = std::max(*growth_capacity, minimum_capacity);
         SlotAlloc slot_alloc(alloc_);
@@ -2626,6 +2636,7 @@ private:
 
             // Allocate both new buffers before retiring any old storage. A failed allocation
             // must leave the existing table usable and owned, including on an empty table.
+#if defined(__cpp_exceptions)
             try {
                 initialize(new_capacity);
             } catch (...) {
@@ -2637,6 +2648,12 @@ private:
                 shift_ = old_shift;
                 throw;
             }
+#else
+            (void)old_size;
+            (void)old_growth_left;
+            (void)old_shift;
+            initialize(new_capacity);
+#endif
 
             for (size_t i = 0; i < old_capacity; ++i) {
                 if (detail::is_full(old_ctrl[i])) {

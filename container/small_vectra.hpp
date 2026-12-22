@@ -78,7 +78,11 @@ class small_vectra
     }
 
     void allocate_heap(size_type cap) {
-        Assert(cap > N, "allocate_heap should only be called when cap > N");
+        CONTAINA_CHECK(cap > N);
+        if (cap > max_size()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("small_vectra: capacity exceeds max_size");
+        }
+        (void)safe::checked_byte_size<T>(cap);
         _start = AllocTraits::allocate(_alloc, cap);
         _edge = _start + cap;
     }
@@ -180,7 +184,7 @@ class small_vectra
         // Relocate old elements to new buffer
         if (old_size > 0) {
             if constexpr (IsRelocatable<T>) {
-                std::memcpy(new_start, old_start, old_size * sizeof(T));
+                std::memcpy(new_start, old_start, safe::checked_byte_size<T>(old_size));
             } else {
                 T* dst = new_start;
                 for (T* src = old_start; src != old_finish; ++src, ++dst) {
@@ -204,14 +208,25 @@ class small_vectra
     }
 
     // Growth factor: 2x (matches libstdc++ std::vector for better performance)
-    [[nodiscard]] auto compute_next_capacity() const noexcept -> size_type {
+    [[nodiscard]] auto compute_next_capacity() const -> size_type {
         auto cap = capacity();
+        const auto max_cap = max_size();
+        if (cap >= max_cap) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("small_vectra: capacity overflow");
+        }
         // Use 2x growth for better amortized performance
         // For inline->heap transition, at least 2*N
+        size_type next_cap = 0;
         if (cap < N) {
-            return N * 2;
+            if (!safe::checked_mul_size(N, 2, &next_cap) || next_cap > max_cap) {
+                return max_cap;
+            }
+            return next_cap;
         }
-        return cap * 2;
+        if (!safe::checked_mul_size(cap, 2, &next_cap) || next_cap > max_cap) {
+            return max_cap;
+        }
+        return next_cap;
     }
 
    public:
@@ -540,6 +555,7 @@ public:
             _edge = _start + N;
             if (sz > 0) {
                 (void)move_range_without_overlap(_start, old_start, old_finish);
+                destroy_range(old_start, old_finish);
             }
             _finish = _start + sz;
             AllocTraits::deallocate(_alloc, old_start, old_cap);
@@ -551,22 +567,26 @@ public:
 
     // Element access
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) noexcept -> reference {
-        Assert(index < size(), "index out of range");
+        CONTAINA_CHECK(index < size());
         return _start[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) const noexcept -> const_reference {
-        Assert(index < size(), "index out of range");
+        CONTAINA_CHECK(index < size());
         return _start[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) -> reference {
-        Assert(index < size(), "index out of range");
+        if (index >= size()) [[unlikely]] {
+            CONTAINA_THROW_OUT_OF_RANGE("small_vectra::at: index out of range");
+        }
         return _start[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) const -> const_reference {
-        Assert(index < size(), "index out of range");
+        if (index >= size()) [[unlikely]] {
+            CONTAINA_THROW_OUT_OF_RANGE("small_vectra::at: index out of range");
+        }
         return _start[index];
     }
 
@@ -574,22 +594,22 @@ public:
     [[nodiscard, gnu::always_inline]] constexpr auto data() const noexcept -> const_pointer { return _start; }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() noexcept -> reference {
-        Assert(size() > 0, "front on empty container");
+        CONTAINA_CHECK(size() > 0);
         return *_start;
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() const noexcept -> const_reference {
-        Assert(size() > 0, "front on empty container");
+        CONTAINA_CHECK(size() > 0);
         return *_start;
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() noexcept -> reference {
-        Assert(size() > 0, "back on empty container");
+        CONTAINA_CHECK(size() > 0);
         return *(_finish - 1);
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() const noexcept -> const_reference {
-        Assert(size() > 0, "back on empty container");
+        CONTAINA_CHECK(size() > 0);
         return *(_finish - 1);
     }
 
@@ -791,7 +811,7 @@ public:
     }
 
     void pop_back() noexcept {
-        Assert(size() > 0, "pop_back on empty container");
+        CONTAINA_CHECK(size() > 0);
         --_finish;
         destroy_ptr(_finish);
     }
@@ -893,7 +913,7 @@ public:
 
     // Erase operations
     auto erase(const_iterator pos) -> iterator {
-        Assert(pos >= cbegin() && pos < cend(), "invalid iterator");
+        CONTAINA_CHECK(pos >= cbegin() && pos < cend());
         T* pos_ptr = const_cast<T*>(pos.operator->());
         destroy_ptr(pos_ptr);
         move_range_forward(pos_ptr, pos_ptr + 1, _finish);
@@ -902,8 +922,7 @@ public:
     }
 
     auto erase(const_iterator first, const_iterator last) -> iterator {
-        Assert(first >= cbegin() && last <= cend(), "invalid range");
-        Assert(last >= first, "invalid range");
+        CONTAINA_CHECK(first >= cbegin() && last <= cend() && last >= first);
         T* first_ptr = const_cast<T*>(first.operator->());
         T* last_ptr = const_cast<T*>(last.operator->());
         if (first_ptr != last_ptr) {

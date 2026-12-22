@@ -85,6 +85,10 @@ class devectra
     [[nodiscard]] auto back_spare() const noexcept -> size_type { return _capacity - _offset - _size; }
 
     void allocate(size_type cap) {
+        if (cap > max_size()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("devectra: capacity exceeds max_size");
+        }
+        (void)safe::checked_byte_size<T>(cap);
         _buffer = AllocTraits::allocate(_alloc, cap);
         _capacity = cap;
     }
@@ -97,12 +101,26 @@ class devectra
         }
     }
 
-    // Grow the buffer, centering elements to leave space at both ends
-    void grow(size_type min_capacity) {
-        size_type new_cap = std::max(min_capacity, _capacity * kGrowthFactor);
+    [[nodiscard]] auto checked_grown_capacity(size_type min_capacity) const -> size_type {
+        const size_type max_cap = max_size();
+        if (min_capacity > max_cap) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("devectra: capacity exceeds max_size");
+        }
+        size_type doubled = 0;
+        if (!safe::checked_mul_size(_capacity, kGrowthFactor, &doubled) || doubled > max_cap) {
+            doubled = max_cap;
+        }
+        size_type new_cap = std::max(min_capacity, doubled);
         if (new_cap < kDefaultCapacity) {
             new_cap = kDefaultCapacity;
         }
+        (void)safe::checked_byte_size<T>(new_cap);
+        return new_cap;
+    }
+
+    // Grow the buffer, centering elements to leave space at both ends
+    void grow(size_type min_capacity) {
+        size_type new_cap = checked_grown_capacity(min_capacity);
 
         T* new_buffer = AllocTraits::allocate(_alloc, new_cap);
 
@@ -164,11 +182,9 @@ class devectra
         }
 
         // Grow and center elements - leave room for both front and back operations
-        size_type min_cap = count + _size + count;  // Extra slack for back too
-        size_type new_cap = std::max(min_cap, _capacity * kGrowthFactor);
-        if (new_cap < kDefaultCapacity) {
-            new_cap = kDefaultCapacity;
-        }
+        size_type min_cap = safe::checked_add_or_trap(
+            safe::checked_add_or_trap(count, _size), count);  // Extra slack for back too
+        size_type new_cap = checked_grown_capacity(min_cap);
 
         T* new_buffer = AllocTraits::allocate(_alloc, new_cap);
 
@@ -215,7 +231,7 @@ class devectra
                 T* src = data_start();
                 T* dst = _buffer + new_offset;
                 if constexpr (IsRelocatable<T>) {
-                    std::memmove(dst, src, _size * sizeof(T));
+                    std::memmove(dst, src, safe::checked_byte_size<T>(_size));
                 } else {
                     for (size_type i = 0; i < _size; ++i) {
                         new (dst + i) T(std::move(src[i]));
@@ -230,11 +246,9 @@ class devectra
         }
 
         // Grow and center elements - leave room for both front and back operations
-        size_type min_cap = count + _size + count;  // Extra slack for front too
-        size_type new_cap = std::max(min_cap, _capacity * kGrowthFactor);
-        if (new_cap < kDefaultCapacity) {
-            new_cap = kDefaultCapacity;
-        }
+        size_type min_cap = safe::checked_add_or_trap(
+            safe::checked_add_or_trap(count, _size), count);  // Extra slack for front too
+        size_type new_cap = checked_grown_capacity(min_cap);
 
         T* new_buffer = AllocTraits::allocate(_alloc, new_cap);
 
@@ -514,11 +528,15 @@ class devectra
         }
 
         T* new_buffer = nullptr;
+#if defined(__cpp_exceptions)
         try {
             new_buffer = AllocTraits::allocate(_alloc, _size);
         } catch (...) {
             return;  // Don't throw, just keep current allocation
         }
+#else
+        new_buffer = AllocTraits::allocate(_alloc, _size);
+#endif
 
         T* old_start = data_start();
         T* old_end = data_end();
@@ -532,25 +550,25 @@ class devectra
 
     // Element access
     [[nodiscard, gnu::always_inline]] auto operator[](size_type index) noexcept -> reference {
-        Assert(index < _size, "index out of range");
+        CONTAINA_CHECK(index < _size);
         return data_start()[index];
     }
 
     [[nodiscard, gnu::always_inline]] auto operator[](size_type index) const noexcept -> const_reference {
-        Assert(index < _size, "index out of range");
+        CONTAINA_CHECK(index < _size);
         return data_start()[index];
     }
 
     [[nodiscard]] auto at(size_type index) -> reference {
         if (index >= _size) [[unlikely]] {
-            throw std::out_of_range("devectra::at: index out of range");
+            CONTAINA_THROW_OUT_OF_RANGE("devectra::at: index out of range");
         }
         return data_start()[index];
     }
 
     [[nodiscard]] auto at(size_type index) const -> const_reference {
         if (index >= _size) [[unlikely]] {
-            throw std::out_of_range("devectra::at: index out of range");
+            CONTAINA_THROW_OUT_OF_RANGE("devectra::at: index out of range");
         }
         return data_start()[index];
     }
@@ -560,22 +578,22 @@ class devectra
     [[nodiscard, gnu::always_inline]] auto data() const noexcept -> const_pointer { return data_start(); }
 
     [[nodiscard, gnu::always_inline]] auto front() noexcept -> reference {
-        Assert(_size > 0, "front on empty container");
+        CONTAINA_CHECK(_size > 0);
         return *data_start();
     }
 
     [[nodiscard, gnu::always_inline]] auto front() const noexcept -> const_reference {
-        Assert(_size > 0, "front on empty container");
+        CONTAINA_CHECK(_size > 0);
         return *data_start();
     }
 
     [[nodiscard, gnu::always_inline]] auto back() noexcept -> reference {
-        Assert(_size > 0, "back on empty container");
+        CONTAINA_CHECK(_size > 0);
         return *(data_end() - 1);
     }
 
     [[nodiscard, gnu::always_inline]] auto back() const noexcept -> const_reference {
-        Assert(_size > 0, "back on empty container");
+        CONTAINA_CHECK(_size > 0);
         return *(data_end() - 1);
     }
 
@@ -611,7 +629,7 @@ class devectra
     }
 
     void pop_front() noexcept {
-        Assert(_size > 0, "pop_front on empty container");
+        CONTAINA_CHECK(_size > 0);
         destroy_ptr(data_start());
         ++_offset;
         --_size;
@@ -646,7 +664,7 @@ class devectra
     }
 
     void pop_back() noexcept {
-        Assert(_size > 0, "pop_back on empty container");
+        CONTAINA_CHECK(_size > 0);
         --_size;
         destroy_ptr(data_end());
     }

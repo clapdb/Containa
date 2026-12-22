@@ -148,6 +148,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/)
 option(CONTAINA_BUILD_MODULES "Build Containa C++ module interface" OFF)
 option(CONTAINA_BUILD_TESTS "Build Containa tests" ${CONTAINA_IS_TOP_LEVEL})
 option(CONTAINA_BUILD_BENCHMARKS "Build Containa benchmarks" ${CONTAINA_IS_TOP_LEVEL})
+option(CONTAINA_SAFECPP "Enable rutlang-ai/safecpp hardening" OFF)
+set(CONTAINA_SAFECPP_DIR "" CACHE PATH "Path to local rutlang-ai/safecpp checkout")
 
 if(CONTAINA_BUILD_MODULES)
     # CXX_MODULES file sets landed in CMake 3.28. The project as a whole still supports 3.20, so say so
@@ -171,6 +173,29 @@ target_include_directories(containa INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:include>
 )
+
+if(CONTAINA_SAFECPP)
+    if(CONTAINA_SAFECPP_DIR)
+        set(_containa_safecpp_include "${CONTAINA_SAFECPP_DIR}/include")
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            containa_safecpp
+            GIT_REPOSITORY https://github.com/rutlang-ai/safecpp.git
+            GIT_TAG        main
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(containa_safecpp)
+        set(_containa_safecpp_include "${containa_safecpp_SOURCE_DIR}/include")
+    endif()
+    target_include_directories(containa INTERFACE "${_containa_safecpp_include}")
+    target_compile_definitions(containa INTERFACE CONTAINA_USE_SAFECPP=1)
+    if(CONTAINA_IS_TOP_LEVEL)
+        include_directories("${_containa_safecpp_include}")
+        add_compile_definitions(CONTAINA_USE_SAFECPP=1)
+    endif()
+    message(STATUS "Containa safecpp hardening enabled: ${_containa_safecpp_include}")
+endif()
 # A BMI can only be loaded by a TU compiled at the same standard as the BMI. Not "at least" -- the same:
 #
 #   error: language dialect differs 'C++20', expected 'C++23'
