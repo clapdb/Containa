@@ -72,13 +72,13 @@ class static_vectra
 
     void throw_if_full() const {
         if (_size >= N) [[unlikely]] {
-            throw std::length_error("static_vectra capacity exceeded");
+            CONTAINA_THROW_LENGTH_ERROR("static_vectra capacity exceeded");
         }
     }
 
     void throw_if_insufficient(size_type required) const {
         if (required > N) [[unlikely]] {
-            throw std::length_error("static_vectra capacity exceeded");
+            CONTAINA_THROW_LENGTH_ERROR("static_vectra capacity exceeded");
         }
     }
 
@@ -185,7 +185,7 @@ class static_vectra
     // but we provide it for API compatibility
     void reserve(size_type new_cap) {
         if (new_cap > N) [[unlikely]] {
-            throw std::length_error("static_vectra::reserve: capacity exceeded");
+            CONTAINA_THROW_LENGTH_ERROR("static_vectra::reserve: capacity exceeded");
         }
     }
 
@@ -194,25 +194,25 @@ class static_vectra
 
     // Element access
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) noexcept -> reference {
-        Assert(index < _size, "index out of range");
+        CONTAINA_CHECK(index < _size);
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) const noexcept -> const_reference {
-        Assert(index < _size, "index out of range");
+        CONTAINA_CHECK(index < _size);
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) -> reference {
         if (index >= _size) [[unlikely]] {
-            throw std::out_of_range("static_vectra::at: index out of range");
+            CONTAINA_THROW_OUT_OF_RANGE("static_vectra::at: index out of range");
         }
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) const -> const_reference {
         if (index >= _size) [[unlikely]] {
-            throw std::out_of_range("static_vectra::at: index out of range");
+            CONTAINA_THROW_OUT_OF_RANGE("static_vectra::at: index out of range");
         }
         return data_ptr()[index];
     }
@@ -222,22 +222,22 @@ class static_vectra
     [[nodiscard, gnu::always_inline]] constexpr auto data() const noexcept -> const_pointer { return data_ptr(); }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() noexcept -> reference {
-        Assert(_size > 0, "front on empty container");
+        CONTAINA_CHECK(_size > 0);
         return data_ptr()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() const noexcept -> const_reference {
-        Assert(_size > 0, "front on empty container");
+        CONTAINA_CHECK(_size > 0);
         return data_ptr()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() noexcept -> reference {
-        Assert(_size > 0, "back on empty container");
+        CONTAINA_CHECK(_size > 0);
         return data_ptr()[_size - 1];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() const noexcept -> const_reference {
-        Assert(_size > 0, "back on empty container");
+        CONTAINA_CHECK(_size > 0);
         return data_ptr()[_size - 1];
     }
 

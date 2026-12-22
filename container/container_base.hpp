@@ -28,6 +28,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "safecpp_containa.hpp"
+
 namespace stdb::container {
 
 // Safety mode for container operations
@@ -73,9 +75,11 @@ inline constexpr bool NeedsCleanUp = !std::is_trivially_destructible_v<T>;
 // Value construct a range of elements (zero-initialize for POD types)
 template <typename T>
 VECTRA_ALWAYS_INLINE void construct_range(T* first, T* last) {
+    if (first == last) return;
     if constexpr (std::is_trivially_default_constructible_v<T>) {
         // Zero-initialize for trivial types (matches std::vector behavior)
-        std::memset(first, 0, static_cast<std::size_t>(last - first) * sizeof(T));
+        const std::size_t count = safe::checked_range_count(first, last);
+        std::memset(first, 0, safe::checked_byte_size<T>(count));
     } else {
         std::uninitialized_value_construct(first, last);
     }
@@ -84,10 +88,11 @@ VECTRA_ALWAYS_INLINE void construct_range(T* first, T* last) {
 // Construct a range with a value
 template <typename T>
 VECTRA_ALWAYS_INLINE void construct_range_with_cref(T* first, T* last, const T& value) {
+    if (first == last) return;
     if constexpr (sizeof(T) == 1 && std::is_trivially_copyable_v<T>) {
         // Use memset for single-byte trivial types
-        std::memset(first, *reinterpret_cast<const unsigned char*>(&value),
-                    static_cast<std::size_t>(last - first));
+        const std::size_t count = safe::checked_range_count(first, last);
+        std::memset(first, *reinterpret_cast<const unsigned char*>(&value), count);
     } else {
         std::uninitialized_fill(first, last, value);
     }
@@ -134,8 +139,10 @@ VECTRA_ALWAYS_INLINE void copy_value(T* dst, T&& value) {
 // Copy a range to uninitialized memory (no overlap)
 template <typename T>
 VECTRA_ALWAYS_INLINE void copy_range(T* dst, const T* src_first, const T* src_last) {
+    if (src_first == src_last) return;
     if constexpr (std::is_trivially_copyable_v<T>) {
-        std::memcpy(dst, src_first, static_cast<std::size_t>(src_last - src_first) * sizeof(T));
+        const std::size_t count = safe::checked_range_count(src_first, src_last);
+        std::memcpy(dst, src_first, safe::checked_byte_size<T>(count));
     } else {
         std::uninitialized_copy(src_first, src_last, dst);
     }
@@ -144,9 +151,11 @@ VECTRA_ALWAYS_INLINE void copy_range(T* dst, const T* src_first, const T* src_la
 // Copy from iterator to uninitialized memory
 template <typename T, typename InputIt>
 VECTRA_ALWAYS_INLINE void copy_from_iterator(T* dst, InputIt first, InputIt last) {
+    if (first == last) return;
     if constexpr (std::is_trivially_copyable_v<T> &&
                   std::is_same_v<InputIt, const T*>) {
-        std::memcpy(dst, first, static_cast<std::size_t>(last - first) * sizeof(T));
+        const std::size_t count = safe::checked_range_count(first, last);
+        std::memcpy(dst, first, safe::checked_byte_size<T>(count));
     } else {
         std::uninitialized_copy(first, last, dst);
     }
@@ -157,9 +166,10 @@ VECTRA_ALWAYS_INLINE void copy_from_iterator(T* dst, InputIt first, InputIt last
 // Returns pointer past last destination element
 template <typename T>
 VECTRA_ALWAYS_INLINE T* move_range_without_overlap(T* dst, T* src_first, T* src_last) {
-    std::size_t count = static_cast<std::size_t>(src_last - src_first);
+    if (src_first == src_last) return dst;
+    std::size_t count = safe::checked_range_count(src_first, src_last);
     if constexpr (IsRelocatable<T>) {
-        std::memcpy(dst, src_first, count * sizeof(T));
+        std::memcpy(dst, src_first, safe::checked_byte_size<T>(count));
         return dst + count;
     } else {
         T* d = dst;
@@ -176,8 +186,8 @@ VECTRA_ALWAYS_INLINE void move_range_forward(T* dst, T* src_first, T* src_last) 
     if (src_first == src_last) return;
 
     if constexpr (IsRelocatable<T>) {
-        std::size_t count = static_cast<std::size_t>(src_last - src_first);
-        std::memmove(dst, src_first, count * sizeof(T));
+        std::size_t count = safe::checked_range_count(src_first, src_last);
+        std::memmove(dst, src_first, safe::checked_byte_size<T>(count));
     } else {
         // Forward move for overlapping ranges where dst < src
         T* d = dst;
