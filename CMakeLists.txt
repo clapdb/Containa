@@ -165,11 +165,13 @@ if(CONTAINA_BUILD_MODULES)
             BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/container
             FILES container/containa.cppm
     )
+    set(_containa_visibility PUBLIC)
 else()
     add_library(containa INTERFACE)
+    set(_containa_visibility INTERFACE)
 endif()
 
-target_include_directories(containa INTERFACE
+target_include_directories(containa ${_containa_visibility}
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:include>
 )
@@ -188,8 +190,8 @@ if(CONTAINA_SAFECPP)
         FetchContent_MakeAvailable(containa_safecpp)
         set(_containa_safecpp_include "${containa_safecpp_SOURCE_DIR}/include")
     endif()
-    target_include_directories(containa INTERFACE "${_containa_safecpp_include}")
-    target_compile_definitions(containa INTERFACE CONTAINA_USE_SAFECPP=1)
+    target_include_directories(containa ${_containa_visibility} "${_containa_safecpp_include}")
+    target_compile_definitions(containa ${_containa_visibility} CONTAINA_USE_SAFECPP=1)
     if(CONTAINA_IS_TOP_LEVEL)
         include_directories("${_containa_safecpp_include}")
         add_compile_definitions(CONTAINA_USE_SAFECPP=1)
