@@ -86,13 +86,13 @@ FLAT_MAP_ALWAYS_INLINE constexpr uint64_t wymum(uint64_t a, uint64_t b) {
 }
 
 FLAT_MAP_ALWAYS_INLINE uint64_t wyr8(const uint8_t* p) {
-    uint64_t v;
+    uint64_t v = 0;
     std::memcpy(&v, p, 8);
     return v;
 }
 
 FLAT_MAP_ALWAYS_INLINE uint64_t wyr4(const uint8_t* p) {
-    uint32_t v;
+    uint32_t v = 0;
     std::memcpy(&v, p, 4);
     return v;
 }
