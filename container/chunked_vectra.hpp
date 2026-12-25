@@ -192,7 +192,7 @@ class chunked_vectra
         PtrAlloc ptr_alloc(_alloc);
         T** new_dir = PtrAllocTraits::allocate(ptr_alloc, new_cap);
         if (_chunk_count > 0) {
-            std::memcpy(new_dir, _chunks, _chunk_count * sizeof(T*));
+            std::memcpy(new_dir, _chunks, safe::checked_byte_size<T*>(_chunk_count));
         }
         if (_chunks != nullptr) {
             PtrAllocTraits::deallocate(ptr_alloc, _chunks, _chunks_cap);
@@ -335,7 +335,7 @@ class chunked_vectra
             const size_type take = std::min(remaining, kChunkCapacity - off);
             T* dst = _chunks[c] + off;
             if constexpr (std::is_trivially_default_constructible_v<T> && std::is_same_v<Alloc, std::allocator<T>>) {
-                std::memset(dst, 0, take * sizeof(T));
+                std::memset(dst, 0, safe::checked_byte_size<T>(take));
                 _size += take;
             } else {
                 for (size_type i = 0; i < take; ++i) {
@@ -377,7 +377,7 @@ class chunked_vectra
                 const size_type step = std::min({tail_len - moved, src_avail, dst_avail});
                 T* src_ptr = _chunks[chunk_of(src_last)] + (src_avail - step);
                 T* dst_ptr = _chunks[chunk_of(dst_last)] + (dst_avail - step);
-                std::memmove(dst_ptr, src_ptr, step * sizeof(T));
+                std::memmove(dst_ptr, src_ptr, safe::checked_byte_size<T>(step));
                 moved += step;
             }
             // Fill the gap [index, index + count).
@@ -912,7 +912,7 @@ class chunked_vectra
         if (_chunks_cap > _chunk_count) {
             PtrAlloc ptr_alloc(_alloc);
             T** shrunk = PtrAllocTraits::allocate(ptr_alloc, _chunk_count);
-            std::memcpy(shrunk, _chunks, _chunk_count * sizeof(T*));
+            std::memcpy(shrunk, _chunks, safe::checked_byte_size<T*>(_chunk_count));
             PtrAllocTraits::deallocate(ptr_alloc, _chunks, _chunks_cap);
             _chunks = shrunk;
             _chunks_cap = _chunk_count;
@@ -973,7 +973,7 @@ class chunked_vectra
             const size_type take = std::min(remaining, kChunkCapacity - off);
             T* dst = _chunks[c] + off;
             if constexpr (std::is_trivially_copyable_v<T> && std::is_same_v<Alloc, std::allocator<T>>) {
-                std::memcpy(dst, cur, take * sizeof(T));
+                std::memcpy(dst, cur, safe::checked_byte_size<T>(take));
                 _size += take;
             } else {
                 for (size_type i = 0; i < take; ++i) {
@@ -1146,7 +1146,7 @@ class chunked_vectra
                     const size_type src_off = offset_of(src_pos);
                     const size_type step = std::min({tail - moved, kChunkCapacity - dst_off, kChunkCapacity - src_off});
                     std::memmove(_chunks[chunk_of(dst_pos)] + dst_off, _chunks[chunk_of(src_pos)] + src_off,
-                                 step * sizeof(T));
+                                 safe::checked_byte_size<T>(step));
                     moved += step;
                 }
             } else {
@@ -1193,7 +1193,7 @@ template <typename T, std::size_t ChunkCapacity, typename Alloc>
         const auto lspan = lhs.chunk_span(c);
         const auto rspan = rhs.chunk_span(c);
         if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
-            if (std::memcmp(lspan.data(), rspan.data(), lspan.size() * sizeof(T)) != 0) {
+            if (std::memcmp(lspan.data(), rspan.data(), safe::checked_byte_size<T>(lspan.size())) != 0) {
                 return false;
             }
         } else {

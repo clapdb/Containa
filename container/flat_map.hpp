@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "safecpp_containa.hpp"
+
 // Compiler hints
 #if defined(__GNUC__) || defined(__clang__)
 #define FLAT_MAP_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -264,7 +266,7 @@ public:
           bucket_alloc_(std::allocator_traits<BucketAlloc>::select_on_container_copy_construction(other.bucket_alloc_)) {
         if (other.bucket_count_ > 0) {
             allocate_buckets(other.bucket_count_);
-            std::memcpy(buckets_, other.buckets_, bucket_count_ * sizeof(Bucket));
+            std::memcpy(buckets_, other.buckets_, safe::checked_byte_size<Bucket>(bucket_count_));
         }
     }
 
@@ -443,8 +445,18 @@ public:
     }
 
     void reserve(size_type count) {
+        if (count > max_bucket_count()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("flat_map: reserve count overflow");
+        }
         values_.reserve(count);
-        size_t required_buckets = static_cast<size_t>(std::ceil(count / kMaxLoadFactor));
+        // Compute ceil(count / 0.8) = ceil(count * 5 / 4) in exact integer arithmetic.
+        size_t scaled = 0;
+        size_t adjusted = 0;
+        if (!safe::checked_mul_size(count, 5, &scaled) ||
+            !safe::checked_add_size(scaled, 3, &adjusted)) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("flat_map: bucket count overflow");
+        }
+        size_t required_buckets = adjusted / 4;
         if (required_buckets > bucket_count_) {
             rehash(required_buckets);
         }
@@ -456,19 +468,43 @@ public:
     allocator_type get_allocator() const noexcept { return values_.get_allocator(); }
 
 private:
+    static constexpr size_t max_bucket_count() noexcept {
+        constexpr size_t max_by_bytes = std::numeric_limits<size_t>::max() / sizeof(Bucket);
+        // Largest power of 2 <= max_by_bytes
+        constexpr size_t kHighBit = size_t{1} << (sizeof(size_t) * 8 - 1);
+        size_t p = kHighBit;
+        while (p > max_by_bytes) {
+            p >>= 1;
+        }
+        return p;
+    }
+
     static size_t next_power_of_2(size_t n) {
         if (n < kMinBuckets) return kMinBuckets;
+        if (n > max_bucket_count()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("flat_map: bucket count overflow");
+        }
         --n;
         n |= n >> 1;
         n |= n >> 2;
         n |= n >> 4;
         n |= n >> 8;
         n |= n >> 16;
-        n |= n >> 32;
-        return n + 1;
+        if constexpr (sizeof(size_t) > 4) {
+            n |= n >> 32;
+        }
+        size_t out = 0;
+        if (!safe::checked_add_size(n, 1, &out) || out > max_bucket_count()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("flat_map: bucket count overflow");
+        }
+        return out;
     }
 
     void allocate_buckets(size_t count) {
+        if (count == 0 || count > max_bucket_count()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("flat_map: bucket count overflow");
+        }
+        (void)safe::checked_byte_size<Bucket>(count);
         bucket_count_ = count;
         bucket_mask_ = count - 1;
         buckets_ = std::allocator_traits<BucketAlloc>::allocate(bucket_alloc_, count);
@@ -680,7 +716,12 @@ private:
         if (FLAT_MAP_UNLIKELY(bucket_count_ == 0)) {
             allocate_buckets(kMinBuckets);
         } else if (FLAT_MAP_UNLIKELY(values_.size() >= bucket_count_ * kMaxLoadFactor)) {
-            rehash_impl(bucket_count_ * 2);
+            size_t next_buckets = 0;
+            if (!safe::checked_mul_size(bucket_count_, 2, &next_buckets) || next_buckets > max_bucket_count())
+                [[unlikely]] {
+                CONTAINA_THROW_LENGTH_ERROR("flat_map: bucket count overflow");
+            }
+            rehash_impl(next_buckets);
         }
     }
 

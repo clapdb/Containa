@@ -1227,7 +1227,7 @@ class btree_map
         // Shift remaining elements in leaf to the beginning
         size_type remaining = leaf->count - to_move;
         if constexpr (std::is_trivially_copyable_v<storage_type>) {
-            std::memmove(&leaf->slots[0], &leaf->slots[to_move], remaining * sizeof(storage_type));
+            std::memmove(&leaf->slots[0], &leaf->slots[to_move], safe::checked_byte_size<storage_type>(remaining));
         } else {
             for (size_type i = 0; i < remaining; ++i) {
                 leaf->slots[i] = std::move(leaf->slots[to_move + i]);
@@ -1242,7 +1242,7 @@ class btree_map
         // Shift right sibling elements to make room
         size_type right_count = right_sibling->count;
         if constexpr (std::is_trivially_copyable_v<storage_type>) {
-            std::memmove(&right_sibling->slots[to_move], &right_sibling->slots[0], right_count * sizeof(storage_type));
+            std::memmove(&right_sibling->slots[to_move], &right_sibling->slots[0], safe::checked_byte_size<storage_type>(right_count));
         } else {
             for (size_type i = right_count; i > 0; --i) {
                 right_sibling->slots[i + to_move - 1] = std::move(right_sibling->slots[i - 1]);
@@ -1577,7 +1577,7 @@ class btree_map
 
                 // Move elements [mid, count) to right
                 if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                    std::memcpy(new_right->slots, &leaf->slots[mid], (leaf->count - mid) * sizeof(storage_type));
+                    std::memcpy(new_right->slots, &leaf->slots[mid], safe::checked_byte_size<storage_type>(safe::checked_sub_or_trap(leaf->count, mid)));
                 } else {
                     for (size_type i = mid; i < leaf->count; ++i) {
                         new_right->slots[i - mid] = std::move(leaf->slots[i]);
@@ -1598,7 +1598,7 @@ class btree_map
 #endif
                 // Move elements [mid, count) to right
                 if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                    std::memcpy(new_right->slots, &leaf->slots[mid], (leaf->count - mid) * sizeof(storage_type));
+                    std::memcpy(new_right->slots, &leaf->slots[mid], safe::checked_byte_size<storage_type>(safe::checked_sub_or_trap(leaf->count, mid)));
                 } else {
                     for (size_type i = mid; i < leaf->count; ++i) {
                         new_right->slots[i - mid] = std::move(leaf->slots[i]);
@@ -1626,7 +1626,7 @@ class btree_map
                 // Move elements [mid+1, count) to right
                 if constexpr (std::is_trivially_copyable_v<storage_type>) {
                     std::memcpy(new_right->slots, &leaf->slots[mid + 1],
-                                (leaf->count - mid - 1) * sizeof(storage_type));
+                                safe::checked_byte_size<storage_type>(safe::checked_sub_or_trap(safe::checked_sub_or_trap(leaf->count, mid), 1)));
                 } else {
                     for (size_type i = mid + 1; i < leaf->count; ++i) {
                         new_right->slots[i - mid - 1] = std::move(leaf->slots[i]);
@@ -1875,7 +1875,7 @@ class btree_map
         size_type remaining = leaf->count - 1 - pos;
         if (remaining > 0) {
             if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                std::memmove(&leaf->slots[pos], &leaf->slots[pos + 1], remaining * sizeof(storage_type));
+                std::memmove(&leaf->slots[pos], &leaf->slots[pos + 1], safe::checked_byte_size<storage_type>(remaining));
             } else {
                 for (size_type i = pos; i < leaf->count - 1; ++i) {
                     leaf->slots[i] = std::move(leaf->slots[i + 1]);
@@ -1932,7 +1932,7 @@ class btree_map
         // Shift leaf elements right to make room at position 0
         if (leaf->count > 0) {
             if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                std::memmove(&leaf->slots[1], &leaf->slots[0], leaf->count * sizeof(storage_type));
+                std::memmove(&leaf->slots[1], &leaf->slots[0], safe::checked_byte_size<storage_type>(leaf->count));
             } else {
                 for (size_type i = leaf->count; i > 0; --i) {
                     leaf->slots[i] = std::move(leaf->slots[i - 1]);
@@ -1963,7 +1963,7 @@ class btree_map
         size_type remaining = right_sibling->count - 1;
         if (remaining > 0) {
             if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                std::memmove(&right_sibling->slots[0], &right_sibling->slots[1], remaining * sizeof(storage_type));
+                std::memmove(&right_sibling->slots[0], &right_sibling->slots[1], safe::checked_byte_size<storage_type>(remaining));
             } else {
                 for (size_type i = 0; i < remaining; ++i) {
                     right_sibling->slots[i] = std::move(right_sibling->slots[i + 1]);
@@ -1983,7 +1983,7 @@ class btree_map
         // Move all elements from right to left
         if (right->count > 0) {
             if constexpr (std::is_trivially_copyable_v<storage_type>) {
-                std::memcpy(&left->slots[left->count], &right->slots[0], right->count * sizeof(storage_type));
+                std::memcpy(&left->slots[left->count], &right->slots[0], safe::checked_byte_size<storage_type>(right->count));
             } else {
                 for (size_type i = 0; i < right->count; ++i) {
                     left->slots[left->count + i] = std::move(right->slots[i]);

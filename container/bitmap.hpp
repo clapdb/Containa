@@ -27,6 +27,8 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "safecpp_containa.hpp"
+
 // SIMD detection
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -67,19 +69,32 @@ constexpr size_t kCacheLineSize = 64;
 // Number of bits per word
 constexpr size_t kBitsPerWord = 64;
 
-// Calculate number of words needed for n bits
+// Calculate number of words needed for n bits (overflow-free for all size_t)
 [[nodiscard]] constexpr size_t words_for_bits(size_t n) noexcept {
-    return (n + kBitsPerWord - 1) / kBitsPerWord;
+    return n == 0 ? 0 : (n - 1) / kBitsPerWord + 1;
 }
 
 // Aligned memory allocation
 [[nodiscard]] inline uint64_t* allocate_aligned(size_t num_words) {
     if (num_words == 0) return nullptr;
-    size_t bytes = num_words * sizeof(uint64_t);
-    // Round up to cache line boundary
-    bytes = (bytes + kCacheLineSize - 1) & ~(kCacheLineSize - 1);
+    size_t bytes = 0;
+    if (!safe::checked_mul_size(num_words, sizeof(uint64_t), &bytes)) [[unlikely]] {
+        CONTAINA_THROW_LENGTH_ERROR("bitmap: allocation size overflow");
+    }
+    // Round up to cache line boundary without unsigned wraparound
+    size_t rounded = 0;
+    if (!safe::checked_add_size(bytes, kCacheLineSize - 1, &rounded)) [[unlikely]] {
+        CONTAINA_THROW_LENGTH_ERROR("bitmap: aligned allocation size overflow");
+    }
+    bytes = rounded & ~(kCacheLineSize - 1);
     void* ptr = std::aligned_alloc(kCacheLineSize, bytes);
-    if (!ptr) throw std::bad_alloc();
+    if (!ptr) {
+#if defined(__cpp_exceptions)
+        throw std::bad_alloc();
+#else
+        safe::trap();
+#endif
+    }
     return static_cast<uint64_t*>(ptr);
 }
 
@@ -751,14 +766,14 @@ public:
         if (num_bits > 0) {
             _capacity = bitmap_detail::words_for_bits(num_bits);
             _data = bitmap_detail::allocate_aligned(_capacity);
-            std::memset(_data, 0, _capacity * sizeof(word_type));
+            std::memset(_data, 0, safe::checked_byte_size<word_type>(_capacity));
         }
     }
 
     bitmap(const bitmap& other) : _size(other._size), _capacity(other._capacity) {
         if (_capacity > 0) {
             _data = bitmap_detail::allocate_aligned(_capacity);
-            std::memcpy(_data, other._data, _capacity * sizeof(word_type));
+            std::memcpy(_data, other._data, safe::checked_byte_size<word_type>(_capacity));
         }
     }
 
@@ -781,7 +796,7 @@ public:
             }
             _size = other._size;
             if (_capacity > 0) {
-                std::memcpy(_data, other._data, other._capacity * sizeof(word_type));
+                std::memcpy(_data, other._data, safe::checked_byte_size<word_type>(other._capacity));
             }
         }
         return *this;
@@ -806,7 +821,7 @@ public:
 
     [[nodiscard]] size_t size() const noexcept { return _size; }
     [[nodiscard]] bool empty() const noexcept { return _size == 0; }
-    [[nodiscard]] size_t capacity_bits() const noexcept { return _capacity * bits_per_word; }
+    [[nodiscard]] size_t capacity_bits() const noexcept { return safe::checked_mul_or_trap(_capacity, bits_per_word); }
     [[nodiscard]] size_t word_count() const noexcept { return bitmap_detail::words_for_bits(_size); }
 
     void resize(size_t new_size) {
@@ -814,11 +829,12 @@ public:
         if (new_words > _capacity) {
             word_type* new_data = bitmap_detail::allocate_aligned(new_words);
             if (_data) {
-                std::memcpy(new_data, _data, _capacity * sizeof(word_type));
-                std::memset(new_data + _capacity, 0, (new_words - _capacity) * sizeof(word_type));
+                std::memcpy(new_data, _data, safe::checked_byte_size<word_type>(_capacity));
+                std::memset(new_data + _capacity, 0,
+                            safe::checked_byte_size<word_type>(safe::checked_sub_or_trap(new_words, _capacity)));
                 bitmap_detail::deallocate_aligned(_data);
             } else {
-                std::memset(new_data, 0, new_words * sizeof(word_type));
+                std::memset(new_data, 0, safe::checked_byte_size<word_type>(new_words));
             }
             _data = new_data;
             _capacity = new_words;
@@ -843,11 +859,12 @@ public:
         if (new_words > _capacity) {
             word_type* new_data = bitmap_detail::allocate_aligned(new_words);
             if (_data) {
-                std::memcpy(new_data, _data, _capacity * sizeof(word_type));
-                std::memset(new_data + _capacity, 0, (new_words - _capacity) * sizeof(word_type));
+                std::memcpy(new_data, _data, safe::checked_byte_size<word_type>(_capacity));
+                std::memset(new_data + _capacity, 0,
+                            safe::checked_byte_size<word_type>(safe::checked_sub_or_trap(new_words, _capacity)));
                 bitmap_detail::deallocate_aligned(_data);
             } else {
-                std::memset(new_data, 0, new_words * sizeof(word_type));
+                std::memset(new_data, 0, safe::checked_byte_size<word_type>(new_words));
             }
             _data = new_data;
             _capacity = new_words;
@@ -856,7 +873,7 @@ public:
 
     void clear() noexcept {
         if (_data) {
-            std::memset(_data, 0, _capacity * sizeof(word_type));
+            std::memset(_data, 0, safe::checked_byte_size<word_type>(_capacity));
         }
     }
 
