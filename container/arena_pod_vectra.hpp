@@ -171,8 +171,8 @@ class arena_pod_vectra
         if (count > 0) {
             _data = allocate_raw(count);
             store_cap(static_cast<std::uint32_t>(count));
-            store_size(static_cast<std::uint32_t>(count));
             construct_range(_data, _data + count);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 
@@ -180,8 +180,8 @@ class arena_pod_vectra
         if (count > 0) {
             _data = allocate_raw(count);
             store_cap(static_cast<std::uint32_t>(count));
-            store_size(static_cast<std::uint32_t>(count));
             construct_range_with_cref(_data, _data + count, value);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 

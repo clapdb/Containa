@@ -667,6 +667,8 @@ struct ThrowingTracked
         throw_on_ctor = fail_at;
     }
 
+    ThrowingTracked() : ThrowingTracked(0) {}
+
     explicit ThrowingTracked(int v) : value(v) {
         if (ctor_count == throw_on_ctor) {
             throw std::runtime_error("emplace boom");
@@ -1084,6 +1086,259 @@ TEST_CASE("db_vectors::simd_find_and_count_non_integral") {
         CHECK_EQ(simd::simd_count(arr.data(), arr.size(), SmallIdRecord{2U, 0U}), 2U);
     }
 }
+
+#if defined(__cpp_exceptions)
+namespace {
+
+struct ThrowingDefaultPod
+{
+    inline static int ctor_count = 0;
+    inline static int throw_on_ctor = -1;
+
+    int value;
+
+    static void reset(int fail_at) noexcept {
+        ctor_count = 0;
+        throw_on_ctor = fail_at;
+    }
+
+    ThrowingDefaultPod() : value(0) {
+        if (ctor_count == throw_on_ctor) {
+            throw std::runtime_error("pod default ctor boom");
+        }
+        ++ctor_count;
+    }
+    ThrowingDefaultPod(const ThrowingDefaultPod&) = default;
+    auto operator=(const ThrowingDefaultPod&) -> ThrowingDefaultPod& = default;
+    ~ThrowingDefaultPod() = default;
+};
+static_assert(std::is_trivially_copyable_v<ThrowingDefaultPod>);
+static_assert(std::is_trivially_destructible_v<ThrowingDefaultPod>);
+static_assert(!std::is_trivially_default_constructible_v<ThrowingDefaultPod>);
+
+struct ThrowingForwardIt
+{
+    using iterator_category = std::forward_iterator_tag;
+    using difference_type = std::ptrdiff_t;
+    using value_type = int;
+
+    int idx = 0;
+    int fail_at = -1;
+
+    auto operator*() const -> int {
+        if (idx == fail_at) {
+            throw std::runtime_error("iterator deref boom");
+        }
+        return idx;
+    }
+    auto operator++() noexcept -> ThrowingForwardIt& {
+        ++idx;
+        return *this;
+    }
+    auto operator++(int) noexcept -> ThrowingForwardIt {
+        auto tmp = *this;
+        ++idx;
+        return tmp;
+    }
+    auto operator==(const ThrowingForwardIt& other) const noexcept -> bool { return idx == other.idx; }
+};
+static_assert(std::forward_iterator<ThrowingForwardIt>);
+
+}  // namespace
+
+TEST_CASE("db_vectors::constructor_exception_safety_and_no_leak") {
+    // 1. pod_vectra(count) with throwing default constructor — must free allocated buffer (0 bytes leaked under LSan)
+    {
+        ThrowingDefaultPod::reset(17);
+        CHECK_THROWS_AS((void)pod_vectra<ThrowingDefaultPod>(1024), std::runtime_error);
+    }
+
+    // 2. pod_vectra(first, last) with throwing iterator — must free allocated buffer (0 bytes leaked under LSan)
+    {
+        ThrowingForwardIt first{0, 13};
+        ThrowingForwardIt last{1024, 13};
+        CHECK_THROWS_AS((void)pod_vectra<int>(first, last), std::runtime_error);
+    }
+
+    // 3. pod_vectra::resize(count) throwing preserves old size cleanly
+    {
+        ThrowingDefaultPod::reset(-1);
+        pod_vectra<ThrowingDefaultPod> pv(4);
+        REQUIRE_EQ(pv.size(), 4U);
+        ThrowingDefaultPod::reset(10);
+        CHECK_THROWS_AS(pv.resize(128), std::runtime_error);
+        CHECK_EQ(pv.size(), 4U);
+    }
+
+    // 4. small_vectra inline & heap constructors, copy ctor, copy assign, assign, and realloc_and_emplace_back
+    {
+        // Default-construct inline (count=3 <= 4) throwing on 2nd element
+        ThrowingTracked::reset(2);
+        CHECK_THROWS_AS((void)(small_vectra<ThrowingTracked, 4>(3)), std::runtime_error);
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // Default-construct heap (count=16 > 4) throwing on 5th element — must free heap allocation & destroy 0..4
+        ThrowingTracked::reset(5);
+        CHECK_THROWS_AS((void)(small_vectra<ThrowingTracked, 4>(16)), std::runtime_error);
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // Fill-construct heap throwing on 6th copy
+        ThrowingTracked::reset(-1);
+        {
+            ThrowingTracked src(42);
+            ThrowingTracked::throw_on_ctor = 7;  // 1 src + 6 copies succeed, 7th throws
+            CHECK_THROWS_AS((void)(small_vectra<ThrowingTracked, 4>(16, src)), std::runtime_error);
+            CHECK_EQ(ThrowingTracked::live_count, 1);  // only src alive
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // Copy-construct heap small_vectra throwing mid-copy
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> orig;
+            for (int i = 0; i < 12; ++i) orig.emplace_back(i);
+            const int before = ThrowingTracked::ctor_count;
+            ThrowingTracked::throw_on_ctor = before + 5;
+            CHECK_THROWS_AS((void)(small_vectra<ThrowingTracked, 4>(orig)), std::runtime_error);
+            CHECK_EQ(ThrowingTracked::live_count, 12);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // Copy-assign and assign(count, value) throwing mid-copy
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> orig;
+            for (int i = 0; i < 10; ++i) orig.emplace_back(i);
+            small_vectra<ThrowingTracked, 4> dst;
+            dst.emplace_back(99);
+            dst.emplace_back(100);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 3;
+            CHECK_THROWS_AS((dst = orig), std::runtime_error);
+            CHECK_EQ(dst.size(), 0U);
+            CHECK_EQ(ThrowingTracked::live_count, 10);
+
+            ThrowingTracked::throw_on_ctor = -1;
+            ThrowingTracked src(7);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 4;
+            CHECK_THROWS_AS(dst.assign(16, src), std::runtime_error);
+            CHECK_EQ(dst.size(), 0U);
+            CHECK_EQ(ThrowingTracked::live_count, 11);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // realloc_and_emplace_back throwing during growth must free new_data and preserve existing elements
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> v;
+            for (int i = 0; i < 4; ++i) v.emplace_back(i);
+            ThrowingTracked src(999);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count;  // throw on copy into new_data[4]
+            CHECK_THROWS_AS(v.push_back(src), std::runtime_error);
+            CHECK_EQ(v.size(), 4U);
+            CHECK_EQ(v[0].value, 0);
+            CHECK_EQ(v[3].value, 3);
+            CHECK_EQ(ThrowingTracked::live_count, 5);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // realloc_and_emplace_back throwing mid-move (k = 2) AFTER new_data[old_size] was already constructed:
+        // must destroy new_data[old_size] and new_data[0..1], free new_data, and NOT double-destroy old_data[0..1]
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> v;
+            for (int i = 0; i < 4; ++i) v.emplace_back(i + 10);
+            ThrowingTracked src(999);
+            // +0 constructs new_data[4], +1 moves old[0], +2 moves old[1], +3 throws on move of old[2]
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 3;
+            CHECK_THROWS_AS(v.push_back(src), std::runtime_error);
+            CHECK_EQ(v.size(), 4U);
+            CHECK_EQ(ThrowingTracked::live_count, 5);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // grow_buffer (via reserve) throwing mid-move must free new_data and destroy moved elements
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> v;
+            for (int i = 0; i < 4; ++i) v.emplace_back(i + 20);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 2;
+            CHECK_THROWS_AS(v.reserve(16), std::runtime_error);
+            CHECK_EQ(v.size(), 4U);
+            CHECK(v.is_small());
+            CHECK_EQ(ThrowingTracked::live_count, 4);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // shrink_heap (via shrink_to_fit when sz > N) throwing mid-move must free new_data
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> v;
+            v.reserve(16);
+            for (int i = 0; i < 6; ++i) v.emplace_back(i + 30);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 3;
+            CHECK_THROWS_AS(v.shrink_to_fit(), std::runtime_error);
+            CHECK_EQ(v.size(), 6U);
+            CHECK_EQ(v.capacity(), 16U);
+            CHECK_EQ(ThrowingTracked::live_count, 6);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // shrink_to_fit (heap -> inline when sz <= N) throwing mid-move must restore _storage.heap
+        ThrowingTracked::reset(-1);
+        {
+            small_vectra<ThrowingTracked, 4> v;
+            v.reserve(16);
+            for (int i = 0; i < 3; ++i) v.emplace_back(i + 40);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 2;
+            CHECK_THROWS_AS(v.shrink_to_fit(), std::runtime_error);
+            CHECK_EQ(v.size(), 3U);
+            CHECK_FALSE(v.is_small());
+            CHECK_EQ(v.capacity(), 16U);
+            CHECK_EQ(ThrowingTracked::live_count, 3);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+    }
+
+    // 5. static_vectra default, fill, and copy constructors throwing mid-way
+    {
+        ThrowingTracked::reset(3);
+        CHECK_THROWS_AS((void)(static_vectra<ThrowingTracked, 8>(6)), std::runtime_error);
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        ThrowingTracked::reset(-1);
+        {
+            ThrowingTracked src(55);
+            ThrowingTracked::throw_on_ctor = 4;  // 1 src + 3 copies succeed, 4th throws
+            CHECK_THROWS_AS((void)(static_vectra<ThrowingTracked, 8>(6, src)), std::runtime_error);
+            CHECK_EQ(ThrowingTracked::live_count, 1);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        ThrowingTracked::reset(-1);
+        {
+            static_vectra<ThrowingTracked, 8> orig;
+            for (int i = 0; i < 6; ++i) orig.emplace_back(i);
+            ThrowingTracked::throw_on_ctor = ThrowingTracked::ctor_count + 2;
+            CHECK_THROWS_AS((void)(static_vectra<ThrowingTracked, 8>(orig)), std::runtime_error);
+            CHECK_EQ(ThrowingTracked::live_count, 6);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+    }
+}
+#endif
 
 // NOLINTEND
 }  // namespace stdb::container

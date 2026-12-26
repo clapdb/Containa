@@ -181,11 +181,7 @@ VECTRA_ALWAYS_INLINE T* move_range_without_overlap(T* dst, T* src_first, T* src_
         std::memcpy(dst, src_first, safe::checked_byte_size<T>(count));
         return dst + count;
     } else {
-        T* d = dst;
-        for (T* s = src_first; s != src_last; ++s, ++d) {
-            new (d) T(std::move(*s));
-        }
-        return d;
+        return std::uninitialized_move(src_first, src_last, dst);
     }
 }
 

@@ -193,22 +193,22 @@ class pod_vectra
     constexpr pod_vectra() noexcept = default;
 
     // Value-initialized (zeroed) constructor for STL parity
-    explicit pod_vectra(size_type count) {
+    explicit pod_vectra(size_type count) : pod_vectra() {
         if (count > 0) {
             _data = allocate_raw(count);
             store_cap(static_cast<std::uint32_t>(count));
-            store_size(static_cast<std::uint32_t>(count));
             construct_range(_data, _data + count);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 
     // Fill constructor
-    pod_vectra(size_type count, const T& value) {
+    pod_vectra(size_type count, const T& value) : pod_vectra() {
         if (count > 0) {
             _data = allocate_raw(count);
             store_cap(static_cast<std::uint32_t>(count));
-            store_size(static_cast<std::uint32_t>(count));
             construct_range_with_cref(_data, _data + count, value);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 
@@ -224,26 +224,26 @@ class pod_vectra
     }
 
     template <std::forward_iterator InputIt>
-    pod_vectra(InputIt first, InputIt last) {
+    pod_vectra(InputIt first, InputIt last) : pod_vectra() {
         auto dist = std::distance(first, last);
         CONTAINA_CHECK(dist >= 0);
         const size_type count = static_cast<size_type>(dist);
         if (count > 0) {
             _data = allocate_raw(count);
             store_cap(static_cast<std::uint32_t>(count));
-            store_size(static_cast<std::uint32_t>(count));
             copy_from_iterator(_data, first, last);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 
     pod_vectra(std::initializer_list<T> init) : pod_vectra(init.begin(), init.end()) {}
 
-    pod_vectra(const pod_vectra& other) {
+    pod_vectra(const pod_vectra& other) : pod_vectra() {
         if (other.load_size() > 0) {
             _data = allocate_raw(other.load_size());
             store_cap(other.load_size());
+            std::memcpy(_data, other._data, static_cast<size_type>(other.load_size()) * sizeof(T));
             store_size(other.load_size());
-            std::memcpy(_data, other._data, static_cast<size_type>(load_size()) * sizeof(T));
         }
     }
 
@@ -751,9 +751,10 @@ class pod_vectra
 
     void assign(size_type count, const T& value) {
         const T saved = value;
-        resize_for_overwrite(count);
+        reserve_for_overwrite(count);
         if (count > 0) {
             construct_range_with_cref(_data, _data + count, saved);
+            store_size(static_cast<std::uint32_t>(count));
         }
     }
 

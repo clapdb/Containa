@@ -158,6 +158,7 @@ class small_vectra
         T* ptr = AllocTraits::allocate(_alloc, cap);
         _storage.heap.ptr = ptr;
         _storage.heap.cap = static_cast<std::uint32_t>(cap);
+        store_sf(pack_size_flag(0, true));
     }
 
     void free_heap_raw(T* ptr, std::uint32_t cap) noexcept { AllocTraits::deallocate(_alloc, ptr, cap); }
@@ -192,6 +193,30 @@ class small_vectra
         return next;
     }
 
+    struct HeapAllocGuard
+    {
+        small_vectra* self;
+        T* ptr;
+        std::uint32_t cap;
+        std::uint32_t new_elem_idx;
+        std::uint32_t moved_count;
+        bool constructed_new;
+
+        ~HeapAllocGuard() noexcept {
+            if (ptr != nullptr) {
+                if constexpr (NeedsCleanUp<T>) {
+                    for (std::uint32_t i = moved_count; i > 0; --i) {
+                        AllocTraits::destroy(self->_alloc, ptr + (i - 1U));
+                    }
+                    if (constructed_new) {
+                        AllocTraits::destroy(self->_alloc, ptr + new_elem_idx);
+                    }
+                }
+                self->free_heap_raw(ptr, cap);
+            }
+        }
+    };
+
     [[gnu::noinline, gnu::cold]] void grow_buffer(size_type new_cap) {
         check_max_size(new_cap);
         CONTAINA_CHECK(new_cap > capacity());
@@ -202,11 +227,13 @@ class small_vectra
         const std::uint32_t old_cap = was_heap ? _storage.heap.cap : static_cast<std::uint32_t>(N);
 
         T* new_data = AllocTraits::allocate(_alloc, new_cap);
+        HeapAllocGuard guard{this, new_data, static_cast<std::uint32_t>(new_cap), 0, 0, false};
         if (old_size > 0) {
             (void)move_range_without_overlap(new_data, old_data, old_data + old_size);
             destroy_range(old_data, old_data + old_size);
         }
 
+        guard.ptr = nullptr;
         _storage.heap.ptr = new_data;
         _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
         store_sf(pack_size_flag(old_size, true));
@@ -224,11 +251,13 @@ class small_vectra
 
         T* old_data = _storage.heap.ptr;
         T* new_data = AllocTraits::allocate(_alloc, new_cap);
+        HeapAllocGuard guard{this, new_data, static_cast<std::uint32_t>(new_cap), 0, 0, false};
         if (old_size > 0) {
             (void)move_range_without_overlap(new_data, old_data, old_data + old_size);
             destroy_range(old_data, old_data + old_size);
         }
 
+        guard.ptr = nullptr;
         _storage.heap.ptr = new_data;
         _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
         free_heap_raw(old_data, old_cap);
@@ -250,22 +279,28 @@ class small_vectra
         const std::uint32_t old_cap = was_heap ? _storage.heap.cap : static_cast<std::uint32_t>(N);
 
         T* new_data = AllocTraits::allocate(_alloc, new_cap);
+        HeapAllocGuard guard{this, new_data, static_cast<std::uint32_t>(new_cap), old_size, 0, false};
+
         AllocTraits::construct(_alloc, new_data + old_size, std::forward<Args>(args)...);
+        guard.constructed_new = true;
 
         if (old_size > 0) {
             if constexpr (IsRelocatable<T>) {
                 std::memcpy(new_data, old_data, static_cast<size_type>(old_size) * sizeof(T));
             } else {
-                T* dst = new_data;
-                for (T* src = old_data; src != old_data + old_size; ++src, ++dst) {
-                    AllocTraits::construct(_alloc, dst, std::move(*src));
-                    if constexpr (NeedsCleanUp<T>) {
-                        AllocTraits::destroy(_alloc, src);
+                for (std::uint32_t i = 0; i < old_size; ++i) {
+                    AllocTraits::construct(_alloc, new_data + i, std::move(old_data[i]));
+                    guard.moved_count = i + 1U;
+                }
+                if constexpr (NeedsCleanUp<T>) {
+                    for (std::uint32_t i = 0; i < old_size; ++i) {
+                        AllocTraits::destroy(_alloc, old_data + i);
                     }
                 }
             }
         }
 
+        guard.ptr = nullptr;
         _storage.heap.ptr = new_data;
         _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
         store_sf(pack_size_flag(old_size + 1U, true));
@@ -371,7 +406,7 @@ class small_vectra
 
     // Copy constructor — fast inline-to-inline path avoids heap check/branch
     small_vectra(const small_vectra& other)
-        : _storage(), _size_and_flag_raw{0}, _alloc(AllocTraits::select_on_container_copy_construction(other._alloc)) {
+        : small_vectra(AllocTraits::select_on_container_copy_construction(other._alloc)) {
         const std::uint32_t other_sf = other.load_sf();
         if (static_cast<std::int32_t>(other_sf) >= 0) [[likely]] {
             if (other_sf > 0) {
@@ -396,7 +431,7 @@ class small_vectra
     }
 
     // Allocator-extended copy constructor (required for PMR support)
-    small_vectra(const small_vectra& other, const Alloc& alloc) : _storage(), _size_and_flag_raw{0}, _alloc(alloc) {
+    small_vectra(const small_vectra& other, const Alloc& alloc) : small_vectra(alloc) {
         const std::uint32_t other_size = other.size_u32();
         T* dst = inline_ptr();
         bool heap = false;
@@ -418,7 +453,7 @@ class small_vectra
     }
 
     // Allocator-extended move constructor (required for PMR support)
-    small_vectra(small_vectra&& other, const Alloc& alloc) : _storage(), _size_and_flag_raw{0}, _alloc(alloc) {
+    small_vectra(small_vectra&& other, const Alloc& alloc) : small_vectra(alloc) {
         if constexpr (AllocTraits::is_always_equal::value) {
             move_from_other(other);
         } else {
@@ -460,6 +495,7 @@ class small_vectra
             if constexpr (NeedsCleanUp<T>) {
                 if (cur_sf > 0) {
                     destroy_range(inline_ptr(), inline_ptr() + cur_sf);
+                    store_sf(0);
                 }
             }
             if (other_sf > 0) {
@@ -472,6 +508,7 @@ class small_vectra
         const std::uint32_t other_size = other_sf & kSizeMask;
         T* cur_data = raw_data();
         destroy_range(cur_data, cur_data + size_u32());
+        store_sf(pack_size_flag(0, is_heap()));
 
         if constexpr (AllocTraits::propagate_on_container_copy_assignment::value) {
             if (_alloc != other._alloc) {
@@ -484,18 +521,14 @@ class small_vectra
             free_heap();
             if (other_size > N) {
                 allocate_heap(other_size);
-                store_sf(pack_size_flag(other_size, true));
-            } else {
-                store_sf(pack_size_flag(other_size, false));
             }
-        } else {
-            store_sf(pack_size_flag(other_size, is_heap()));
         }
 
         if (other_size > 0) {
             const T* src = other.raw_data();
             copy_range(raw_data(), src, src + other_size);
         }
+        store_sf(pack_size_flag(other_size, is_heap()));
 
         return *this;
     }
@@ -509,6 +542,7 @@ class small_vectra
 
         T* cur_data = raw_data();
         destroy_range(cur_data, cur_data + size_u32());
+        store_sf(pack_size_flag(0, is_heap()));
 
         if constexpr (AllocTraits::propagate_on_container_move_assignment::value) {
             free_heap();
@@ -527,18 +561,14 @@ class small_vectra
                     free_heap();
                     if (other_size > N) {
                         allocate_heap(other_size);
-                        store_sf(pack_size_flag(other_size, true));
-                    } else {
-                        store_sf(pack_size_flag(other_size, false));
                     }
-                } else {
-                    store_sf(pack_size_flag(other_size, is_heap()));
                 }
                 if (other_size > 0) {
                     T* src = other.raw_data();
                     (void)move_range_without_overlap(raw_data(), src, src + other_size);
                     destroy_range(src, src + other_size);
                 }
+                store_sf(pack_size_flag(other_size, is_heap()));
                 other.store_sf(pack_size_flag(0, other.is_heap()));
             }
         }
@@ -596,7 +626,20 @@ class small_vectra
             T* old_data = _storage.heap.ptr;
             const std::uint32_t old_cap = _storage.heap.cap;
             if (sz > 0) {
+                struct HeapRestoreGuard
+                {
+                    small_vectra* self;
+                    T* ptr;
+                    std::uint32_t cap;
+                    ~HeapRestoreGuard() noexcept {
+                        if (ptr != nullptr) {
+                            self->_storage.heap.ptr = ptr;
+                            self->_storage.heap.cap = cap;
+                        }
+                    }
+                } guard{this, old_data, old_cap};
                 (void)move_range_without_overlap(inline_ptr(), old_data, old_data + sz);
+                guard.ptr = nullptr;
                 destroy_range(old_data, old_data + sz);
             }
             store_sf(pack_size_flag(sz, false));
@@ -1201,21 +1244,18 @@ class small_vectra
             }
         }
         destroy_range(d, d + old_size);
+        store_sf(pack_size_flag(0, is_heap()));
         if (count > capacity()) {
             free_heap();
             if (count > N) {
                 allocate_heap(count);
-                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), true));
-            } else {
-                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), false));
             }
-        } else {
-            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
         if (count > 0) {
             T* dst = raw_data();
             construct_range_with_cref(dst, dst + count, value);
         }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
     }
 
     template <std::forward_iterator InputIt>
@@ -1227,20 +1267,17 @@ class small_vectra
 
         T* d = raw_data();
         destroy_range(d, d + size_u32());
+        store_sf(pack_size_flag(0, is_heap()));
         if (count > capacity()) {
             free_heap();
             if (count > N) {
                 allocate_heap(count);
-                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), true));
-            } else {
-                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), false));
             }
-        } else {
-            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
         if (count > 0) {
             copy_from_iterator(raw_data(), first, last);
         }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
     }
 
     void assign(std::initializer_list<T> ilist) { assign(ilist.begin(), ilist.end()); }
