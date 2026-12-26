@@ -2,6 +2,7 @@ module;
 #include "boolean_vector.hpp"
 #include "btree_map.hpp"
 #include "btree_set.hpp"
+#include "arena_pod_vectra.hpp"
 #include "art_map.hpp"
 #include "container_base.hpp"
 #include "dense_map.hpp"
@@ -11,6 +12,7 @@ module;
 #include "devectra.hpp"
 #include "flat_map.hpp"
 #include "immutable_ordered_multimap.hpp"
+#include "pod_vectra.hpp"
 #include "ring_buffer.hpp"
 #include "skiplist_map.hpp"
 #include "skiplist_set.hpp"
@@ -124,6 +126,9 @@ using ::stdb::container::robin_hood_policy;
 using ::stdb::container::string_hash;
 using ::stdb::container::swiss_table_policy;
 
+using ::stdb::container::arena_pod_vectra;
+using ::stdb::container::arena_resource_like;
+using ::stdb::container::pod_vectra;
 using ::stdb::container::small_vectra;
 using ::stdb::container::static_vectra;
 
@@ -143,7 +148,14 @@ using ::stdb::container::detail::wyhash;
 // container_base.hpp puts these in `stdb::container::simd`, not in a `detail` namespace, so a textual
 // includer can call them and an importer must be able to as well.
 export namespace stdb::container::simd {
+using ::stdb::container::simd::compress_store4;
+using ::stdb::container::simd::compress_store8;
+using ::stdb::container::simd::compress_store8_iota;
+#if defined(__AVX2__)
+using ::stdb::container::simd::compress_store8_iota_vec;
+#endif
 using ::stdb::container::simd::is_simd_comparable_v;
+using ::stdb::container::simd::simd_count;
 using ::stdb::container::simd::simd_find;
 }  // namespace stdb::container::simd
 

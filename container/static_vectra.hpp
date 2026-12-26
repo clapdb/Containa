@@ -16,32 +16,28 @@
 
 #pragma once
 #include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 
 #include "container_base.hpp"
+#include "safecpp_containa.hpp"
 
 namespace stdb::container {
 
 /*
- * static_vectra is a fixed-capacity vector with embedded storage.
+ * static_vectra is a fixed-capacity, pure-stack vector with embedded storage.
  * It NEVER performs dynamic memory allocation.
  *
- * Template parameters:
- *   T - Element type
- *   N - Maximum capacity (fixed at compile time)
- *
- * Key features:
- *   - Zero heap allocation - all storage is inline
- *   - Fixed maximum capacity known at compile time
- *   - Suitable for embedded systems, real-time systems, and latency-sensitive code
- *   - Throws std::length_error when capacity is exceeded (in Safe mode)
- *   - Supports Safe/Unsafe modes like vectra
- *
- * Use cases:
- *   - Embedded systems without heap
- *   - Real-time systems requiring deterministic memory behavior
- *   - Stack-allocated buffers with known maximum size
- *   - Performance-critical code avoiding allocation overhead
+ * Key properties:
+ *   - Compact size field: uint8_t (N <= 255), uint16_t (N <= 65535), uint32_t (N <= 2^32-1), else size_t
+ *   - Storage at offset 0 so data() has zero address arithmetic
+ *   - Preserves trivial copyability and trivial destructibility when T is trivial
+ *   - Hot-path APIs: unchecked_push_back / unchecked_emplace_back / try_push_back /
+ *     try_emplace_back / resize_uninitialized / append_unchecked
+ *   - Full -fno-exceptions and CONTAINA_USE_SAFECPP compatibility
  */
 template <typename T, std::size_t N>
 class static_vectra
@@ -61,8 +57,35 @@ class static_vectra
     static constexpr size_type static_capacity = N;
 
    private:
+    enum class SizeU8 : std::uint8_t
+    {
+    };
+    enum class SizeU16 : std::uint16_t
+    {
+    };
+    enum class SizeU32 : std::uint32_t
+    {
+    };
+    enum class SizeU64 : std::size_t
+    {
+    };
+
+    // Distinct scoped enum prevents C++ TBAA aliasing with T* element stores (especially uint8_t/uint32_t).
+    using size_storage_type = std::conditional_t<
+      (N <= 255ULL), SizeU8,
+      std::conditional_t<(N <= 65535ULL), SizeU16, std::conditional_t<(N <= 0xFFFFFFFFULL), SizeU32, SizeU64>>>;
+    using internal_size_type = std::underlying_type_t<size_storage_type>;
+
     alignas(T) std::byte _storage[N * sizeof(T)];
-    size_type _size = 0;
+    size_storage_type _size_raw{0};
+
+    [[nodiscard, gnu::always_inline]] constexpr auto load_size() const noexcept -> internal_size_type {
+        return static_cast<internal_size_type>(_size_raw);
+    }
+
+    [[gnu::always_inline]] constexpr void store_size(size_type sz) noexcept {
+        _size_raw = static_cast<size_storage_type>(static_cast<internal_size_type>(sz));
+    }
 
     [[nodiscard, gnu::always_inline]] auto data_ptr() noexcept -> T* { return reinterpret_cast<T*>(_storage); }
 
@@ -70,13 +93,13 @@ class static_vectra
         return reinterpret_cast<const T*>(_storage);
     }
 
-    void throw_if_full() const {
-        if (_size >= N) [[unlikely]] {
+    [[gnu::always_inline]] void throw_if_full() const {
+        if (load_size() >= N) [[unlikely]] {
             CONTAINA_THROW_LENGTH_ERROR("static_vectra capacity exceeded");
         }
     }
 
-    void throw_if_insufficient(size_type required) const {
+    [[gnu::always_inline]] void throw_if_insufficient(size_type required) const {
         if (required > N) [[unlikely]] {
             CONTAINA_THROW_LENGTH_ERROR("static_vectra capacity exceeded");
         }
@@ -86,132 +109,174 @@ class static_vectra
     // Default constructor
     constexpr static_vectra() noexcept = default;
 
-    // Constructor with size (default-initialized elements)
-    explicit static_vectra(size_type count) : _size(0) {
+    // Constructor with size (value-initialized elements)
+    explicit static_vectra(size_type count) : _size_raw{0} {
         throw_if_insufficient(count);
-        _size = count;
         if (count > 0) {
             construct_range(data_ptr(), data_ptr() + count);
+            store_size(static_cast<internal_size_type>(count));
         }
     }
 
     // Constructor with size and value
-    static_vectra(size_type count, const T& value) : _size(0) {
+    static_vectra(size_type count, const T& value) : _size_raw{0} {
         throw_if_insufficient(count);
-        _size = count;
         if (count > 0) {
             construct_range_with_cref(data_ptr(), data_ptr() + count, value);
+            store_size(static_cast<internal_size_type>(count));
         }
     }
 
     // Constructor from iterators
     template <std::forward_iterator InputIt>
-    static_vectra(InputIt first, InputIt last) : _size(0) {
+    static_vectra(InputIt first, InputIt last) : _size_raw{0} {
         auto dist = std::distance(first, last);
-        Assert(dist >= 0, "invalid iterator range");
+        CONTAINA_CHECK(dist >= 0);
         size_type count = static_cast<size_type>(dist);
         throw_if_insufficient(count);
         if (count > 0) {
             copy_from_iterator(data_ptr(), first, last);
-            _size = count;
+            store_size(static_cast<internal_size_type>(count));
         }
     }
 
     // Constructor from initializer list
     static_vectra(std::initializer_list<T> init) : static_vectra(init.begin(), init.end()) {}
 
-    // Copy constructor
-    static_vectra(const static_vectra& other) : _size(0) {
-        if (other._size > 0) {
-            copy_range(data_ptr(), other.data_ptr(), other.data_ptr() + other._size);
-            _size = other._size;
+    // Copy constructor — preserves trivial copyability for trivial T
+    constexpr static_vectra(const static_vectra&)
+    requires(std::is_copy_constructible_v<T> && std::is_trivially_copy_constructible_v<T>)
+    = default;
+
+    static_vectra(const static_vectra& other)
+    requires(std::is_copy_constructible_v<T> && !std::is_trivially_copy_constructible_v<T>)
+        : _size_raw{0} {
+        if (other.load_size() > 0) {
+            copy_range(data_ptr(), other.data_ptr(), other.data_ptr() + other.load_size());
+            store_size(other.load_size());
         }
     }
 
-    // Move constructor
-    static_vectra(static_vectra&& other) noexcept : _size(0) {
-        if (other._size > 0) {
-            (void)move_range_without_overlap(data_ptr(), other.data_ptr(), other.data_ptr() + other._size);
-            destroy_range(other.data_ptr(), other.data_ptr() + other._size);
-            _size = other._size;
-            other._size = 0;
+    // Move constructor — preserves trivial moveability for trivial T
+    constexpr static_vectra(static_vectra&&) noexcept
+    requires(std::is_move_constructible_v<T> && std::is_trivially_move_constructible_v<T>)
+    = default;
+
+    static_vectra(static_vectra&& other) noexcept
+    requires(std::is_move_constructible_v<T> && !std::is_trivially_move_constructible_v<T>)
+        : _size_raw{0} {
+        if (other.load_size() > 0) {
+            (void)move_range_without_overlap(data_ptr(), other.data_ptr(), other.data_ptr() + other.load_size());
+            destroy_range(other.data_ptr(), other.data_ptr() + other.load_size());
+            store_size(other.load_size());
+            other.store_size(0);
         }
     }
 
-    // Copy assignment
-    auto operator=(const static_vectra& other) -> static_vectra& {
+    // Copy assignment — preserves trivial copy assignment for trivial T
+    constexpr auto operator=(const static_vectra&) -> static_vectra&
+    requires(std::is_copy_assignable_v<T> && std::is_trivially_copy_assignable_v<T> &&
+             std::is_trivially_copy_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    = default;
+
+    auto operator=(const static_vectra& other) -> static_vectra&
+    requires(std::is_copy_constructible_v<T> &&
+             !(std::is_copy_assignable_v<T> && std::is_trivially_copy_assignable_v<T> &&
+               std::is_trivially_copy_constructible_v<T> && std::is_trivially_destructible_v<T>))
+    {
         if (this == &other) [[unlikely]] {
             return *this;
         }
-        destroy_range(data_ptr(), data_ptr() + _size);
-        if (other._size > 0) {
-            copy_range(data_ptr(), other.data_ptr(), other.data_ptr() + other._size);
+        destroy_range(data_ptr(), data_ptr() + load_size());
+        store_size(0);
+        if (other.load_size() > 0) {
+            copy_range(data_ptr(), other.data_ptr(), other.data_ptr() + other.load_size());
+            store_size(other.load_size());
         }
-        _size = other._size;
         return *this;
     }
 
-    // Move assignment
-    auto operator=(static_vectra&& other) noexcept -> static_vectra& {
+    // Move assignment — preserves trivial move assignment for trivial T
+    constexpr auto operator=(static_vectra&&) noexcept -> static_vectra&
+    requires(std::is_move_assignable_v<T> && std::is_trivially_move_assignable_v<T> &&
+             std::is_trivially_move_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    = default;
+
+    auto operator=(static_vectra&& other) noexcept -> static_vectra&
+    requires(std::is_move_constructible_v<T> &&
+             !(std::is_move_assignable_v<T> && std::is_trivially_move_assignable_v<T> &&
+               std::is_trivially_move_constructible_v<T> && std::is_trivially_destructible_v<T>))
+    {
         if (this == &other) [[unlikely]] {
             return *this;
         }
-        destroy_range(data_ptr(), data_ptr() + _size);
-        if (other._size > 0) {
-            (void)move_range_without_overlap(data_ptr(), other.data_ptr(), other.data_ptr() + other._size);
-            destroy_range(other.data_ptr(), other.data_ptr() + other._size);
+        destroy_range(data_ptr(), data_ptr() + load_size());
+        store_size(0);
+        if (other.load_size() > 0) {
+            (void)move_range_without_overlap(data_ptr(), other.data_ptr(), other.data_ptr() + other.load_size());
+            destroy_range(other.data_ptr(), other.data_ptr() + other.load_size());
+            store_size(other.load_size());
+            other.store_size(0);
         }
-        _size = other._size;
-        other._size = 0;
         return *this;
     }
 
-    ~static_vectra() { destroy_range(data_ptr(), data_ptr() + _size); }
+    // Destructor — preserves trivial destructibility for trivial T
+    ~static_vectra()
+    requires(std::is_trivially_destructible_v<T>)
+    = default;
+
+    ~static_vectra()
+    requires(!std::is_trivially_destructible_v<T>)
+    {
+        destroy_range(data_ptr(), data_ptr() + load_size());
+    }
 
     // Capacity
-    [[nodiscard, gnu::always_inline]] constexpr auto size() const noexcept -> size_type { return _size; }
+    [[nodiscard, gnu::always_inline]] constexpr auto size() const noexcept -> size_type {
+        return static_cast<size_type>(load_size());
+    }
 
     [[nodiscard, gnu::always_inline]] static constexpr auto capacity() noexcept -> size_type { return N; }
 
     [[nodiscard, gnu::always_inline]] static constexpr auto max_size() noexcept -> size_type { return N; }
 
-    [[nodiscard, gnu::always_inline]] constexpr auto empty() const noexcept -> bool { return _size == 0; }
+    [[nodiscard, gnu::always_inline]] constexpr auto empty() const noexcept -> bool { return load_size() == 0; }
 
-    [[nodiscard, gnu::always_inline]] constexpr auto full() const noexcept -> bool { return _size == N; }
+    [[nodiscard, gnu::always_inline]] constexpr auto full() const noexcept -> bool { return load_size() == N; }
 
-    [[nodiscard, gnu::always_inline]] constexpr auto available() const noexcept -> size_type { return N - _size; }
+    [[nodiscard, gnu::always_inline]] constexpr auto available() const noexcept -> size_type {
+        return N - static_cast<size_type>(load_size());
+    }
 
-    // reserve is a no-op for static_vectra (capacity is fixed)
-    // but we provide it for API compatibility
     void reserve(size_type new_cap) {
         if (new_cap > N) [[unlikely]] {
             CONTAINA_THROW_LENGTH_ERROR("static_vectra::reserve: capacity exceeded");
         }
     }
 
-    // shrink_to_fit is a no-op (capacity is fixed)
     constexpr void shrink_to_fit() noexcept {}
 
     // Element access
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) noexcept -> reference {
-        CONTAINA_CHECK(index < _size);
+        CONTAINA_CHECK(index < load_size());
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) const noexcept -> const_reference {
-        CONTAINA_CHECK(index < _size);
+        CONTAINA_CHECK(index < load_size());
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) -> reference {
-        if (index >= _size) [[unlikely]] {
+        if (index >= load_size()) [[unlikely]] {
             CONTAINA_THROW_OUT_OF_RANGE("static_vectra::at: index out of range");
         }
         return data_ptr()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) const -> const_reference {
-        if (index >= _size) [[unlikely]] {
+        if (index >= load_size()) [[unlikely]] {
             CONTAINA_THROW_OUT_OF_RANGE("static_vectra::at: index out of range");
         }
         return data_ptr()[index];
@@ -222,23 +287,23 @@ class static_vectra
     [[nodiscard, gnu::always_inline]] constexpr auto data() const noexcept -> const_pointer { return data_ptr(); }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() noexcept -> reference {
-        CONTAINA_CHECK(_size > 0);
+        CONTAINA_CHECK(load_size() > 0);
         return data_ptr()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() const noexcept -> const_reference {
-        CONTAINA_CHECK(_size > 0);
+        CONTAINA_CHECK(load_size() > 0);
         return data_ptr()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() noexcept -> reference {
-        CONTAINA_CHECK(_size > 0);
-        return data_ptr()[_size - 1];
+        CONTAINA_CHECK(load_size() > 0);
+        return data_ptr()[load_size() - 1];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() const noexcept -> const_reference {
-        CONTAINA_CHECK(_size > 0);
-        return data_ptr()[_size - 1];
+        CONTAINA_CHECK(load_size() > 0);
+        return data_ptr()[load_size() - 1];
     }
 
     // Iterator support
@@ -327,9 +392,9 @@ class static_vectra
     [[nodiscard]] auto begin() noexcept -> iterator { return iterator(data_ptr()); }
     [[nodiscard]] auto begin() const noexcept -> const_iterator { return const_iterator(data_ptr()); }
     [[nodiscard]] auto cbegin() const noexcept -> const_iterator { return const_iterator(data_ptr()); }
-    [[nodiscard]] auto end() noexcept -> iterator { return iterator(data_ptr() + _size); }
-    [[nodiscard]] auto end() const noexcept -> const_iterator { return const_iterator(data_ptr() + _size); }
-    [[nodiscard]] auto cend() const noexcept -> const_iterator { return const_iterator(data_ptr() + _size); }
+    [[nodiscard]] auto end() noexcept -> iterator { return iterator(data_ptr() + load_size()); }
+    [[nodiscard]] auto end() const noexcept -> const_iterator { return const_iterator(data_ptr() + load_size()); }
+    [[nodiscard]] auto cend() const noexcept -> const_iterator { return const_iterator(data_ptr() + load_size()); }
     [[nodiscard]] auto rbegin() noexcept -> reverse_iterator { return std::make_reverse_iterator(end()); }
     [[nodiscard]] auto rbegin() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(end()); }
     [[nodiscard]] auto crbegin() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(cend()); }
@@ -338,47 +403,242 @@ class static_vectra
     [[nodiscard]] auto crend() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(cbegin()); }
 
     // SIMD-accelerated search operations
-    [[nodiscard]] auto find(const_reference value) noexcept -> iterator {
+    [[nodiscard]] auto find(const_reference value) noexcept(noexcept(*data_ptr() == value)) -> iterator {
         if constexpr (simd::is_simd_comparable_v<T>) {
-            std::size_t idx = simd::simd_find(data_ptr(), _size, value);
+            std::size_t idx = simd::simd_find(data_ptr(), load_size(), value);
             return iterator(data_ptr() + idx);
         } else {
-            for (T* p = data_ptr(); p != data_ptr() + _size; ++p) {
+            for (T* p = data_ptr(); p != data_ptr() + load_size(); ++p) {
                 if (*p == value) return iterator(p);
             }
             return end();
         }
     }
 
-    [[nodiscard]] auto find(const_reference value) const noexcept -> const_iterator {
+    [[nodiscard]] auto find(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> const_iterator {
         if constexpr (simd::is_simd_comparable_v<T>) {
-            std::size_t idx = simd::simd_find(data_ptr(), _size, value);
+            std::size_t idx = simd::simd_find(data_ptr(), load_size(), value);
             return const_iterator(data_ptr() + idx);
         } else {
-            for (const T* p = data_ptr(); p != data_ptr() + _size; ++p) {
+            for (const T* p = data_ptr(); p != data_ptr() + load_size(); ++p) {
                 if (*p == value) return const_iterator(p);
             }
             return cend();
         }
     }
 
-    [[nodiscard]] auto contains(const_reference value) const noexcept -> bool {
+    [[nodiscard]] auto contains(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> bool {
         if constexpr (simd::is_simd_comparable_v<T>) {
-            return simd::simd_find(data_ptr(), _size, value) < _size;
+            return simd::simd_find(data_ptr(), load_size(), value) < load_size();
         } else {
-            for (const T* p = data_ptr(); p != data_ptr() + _size; ++p) {
+            for (const T* p = data_ptr(); p != data_ptr() + load_size(); ++p) {
                 if (*p == value) return true;
             }
             return false;
         }
     }
 
-    [[nodiscard]] auto count(const_reference value) const noexcept -> size_type {
-        size_type result = 0;
-        for (const T* p = data_ptr(); p != data_ptr() + _size; ++p) {
-            if (*p == value) ++result;
+    [[nodiscard]] auto count(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> size_type {
+        if constexpr (simd::is_simd_comparable_v<T>) {
+            return simd::simd_count(data_ptr(), load_size(), value);
+        } else {
+            size_type result = 0;
+            for (const T* p = data_ptr(); p != data_ptr() + load_size(); ++p) {
+                if (*p == value) ++result;
+            }
+            return result;
         }
-        return result;
+    }
+
+    // Hot-path unchecked modifiers (no exception path, compiler assumes capacity)
+    [[gnu::always_inline]] auto unchecked_push_back(const value_type& value) noexcept(
+      std::is_nothrow_copy_constructible_v<T>) -> reference {
+        const auto sz = load_size();
+        CONTAINA_CHECK(sz < N);
+        VECTRA_ASSUME(sz < N);
+        T* slot = data_ptr() + sz;
+        copy_cref(slot, value);
+        store_size(static_cast<size_type>(sz) + 1U);
+        return *slot;
+    }
+
+    [[gnu::always_inline]] auto unchecked_push_back(value_type&& value) noexcept(
+      std::is_nothrow_move_constructible_v<T>) -> reference {
+        const auto sz = load_size();
+        CONTAINA_CHECK(sz < N);
+        VECTRA_ASSUME(sz < N);
+        T* slot = data_ptr() + sz;
+        copy_value(slot, std::move(value));
+        store_size(static_cast<size_type>(sz) + 1U);
+        return *slot;
+    }
+
+    template <typename... Args>
+    [[gnu::always_inline]] auto unchecked_emplace_back(Args&&... args) noexcept(
+      std::is_nothrow_constructible_v<T, Args...>) -> reference {
+        const auto sz = load_size();
+        CONTAINA_CHECK(sz < N);
+        VECTRA_ASSUME(sz < N);
+        T* slot = data_ptr() + sz;
+        new (slot) T(std::forward<Args>(args)...);
+        store_size(static_cast<size_type>(sz) + 1U);
+        return *slot;
+    }
+
+    // RAII register-local batch writer: checks capacity ONCE, writes via raw T* in a register, commits _size ONCE.
+    class AppendWriter
+    {
+       public:
+        AppendWriter(static_vectra* owner, T* base) noexcept : _owner(owner), _base(base), _cur(base) {}
+        AppendWriter(const AppendWriter&) = delete;
+        auto operator=(const AppendWriter&) -> AppendWriter& = delete;
+        AppendWriter(AppendWriter&& other) noexcept
+            : _owner(std::exchange(other._owner, nullptr)), _base(other._base), _cur(other._cur) {}
+        ~AppendWriter() noexcept { commit(); }
+
+        [[gnu::always_inline]] void write_unchecked(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
+            copy_cref(_cur, value);
+            ++_cur;
+        }
+
+        // Branchless predicated store for selective filter/gather loops (requires trivially copyable T).
+        // Caller must invoke write_if at most `max_additional` times.
+        [[gnu::always_inline]] void write_if(bool cond, const T& value) noexcept
+        requires(std::is_trivially_copyable_v<T>)
+        {
+            *_cur = value;
+            _cur += static_cast<std::size_t>(cond);
+        }
+
+        [[gnu::always_inline]] void write_masked8(const T* src, std::uint8_t mask) noexcept
+        requires(sizeof(T) == 4 && std::is_trivially_copyable_v<T>)
+        {
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 8U) {
+                if (static_cast<size_type>(end - _cur) >= 8U) [[likely]] {
+                    _cur += simd::compress_store8(_cur, src, mask);
+                    return;
+                }
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = src[lane];
+                }
+            }
+        }
+
+        [[gnu::always_inline]] void write_masked8_iota(std::uint32_t base_idx, std::uint8_t mask) noexcept
+        requires(std::is_same_v<T, std::uint32_t>)
+        {
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 8U) {
+                if (static_cast<size_type>(end - _cur) >= 8U) [[likely]] {
+                    _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+                    return;
+                }
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = base_idx + lane;
+                }
+            }
+        }
+
+        [[gnu::always_inline]] void write_masked4(const T* src, std::uint8_t mask) noexcept
+        requires(sizeof(T) == 8 && std::is_trivially_copyable_v<T>)
+        {
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 4U) {
+                if (static_cast<size_type>(end - _cur) >= 4U) [[likely]] {
+                    _cur += simd::compress_store4(_cur, src, mask);
+                    return;
+                }
+            }
+            const std::uint8_t m = mask & 0x0FU;
+            for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+                if ((m & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = src[lane];
+                }
+            }
+        }
+
+        [[gnu::always_inline]] void write_unchecked(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
+            copy_value(_cur, std::move(value));
+            ++_cur;
+        }
+
+        template <typename... Args>
+        [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept(
+          std::is_nothrow_constructible_v<T, Args...>) -> reference {
+            T* slot = _cur;
+            new (slot) T(std::forward<Args>(args)...);
+            ++_cur;
+            return *slot;
+        }
+
+        [[nodiscard, gnu::always_inline]] auto written() const noexcept -> size_type {
+            return static_cast<size_type>(_cur - _base);
+        }
+
+        [[gnu::always_inline]] void commit() noexcept {
+            if (_owner != nullptr) {
+                const auto count = static_cast<size_type>(_cur - _base);
+                _owner->store_size(static_cast<size_type>(_owner->load_size()) + count);
+                _owner = nullptr;
+            }
+        }
+
+       private:
+        static_vectra* _owner;
+        T* _base;
+        T* _cur;
+    };
+
+    [[nodiscard, gnu::always_inline]] auto begin_append(size_type max_additional) -> AppendWriter {
+        const size_type sz = load_size();
+        throw_if_insufficient(safe::checked_add_or_trap(sz, max_additional));
+        return AppendWriter(this, data_ptr() + sz);
+    }
+
+    // Non-throwing try_* modifiers (std::inplace_vector-compatible)
+    [[nodiscard, gnu::always_inline]] auto try_push_back(const value_type& value) noexcept(
+      std::is_nothrow_copy_constructible_v<T>) -> pointer {
+        if (load_size() >= N) [[unlikely]] {
+            return nullptr;
+        }
+        return std::addressof(unchecked_push_back(value));
+    }
+
+    [[nodiscard, gnu::always_inline]] auto try_push_back(value_type&& value) noexcept(
+      std::is_nothrow_move_constructible_v<T>) -> pointer {
+        if (load_size() >= N) [[unlikely]] {
+            return nullptr;
+        }
+        return std::addressof(unchecked_push_back(std::move(value)));
+    }
+
+    template <typename... Args>
+    [[nodiscard, gnu::always_inline]] auto try_emplace_back(Args&&... args) noexcept(
+      std::is_nothrow_constructible_v<T, Args...>) -> pointer {
+        if (load_size() >= N) [[unlikely]] {
+            return nullptr;
+        }
+        return std::addressof(unchecked_emplace_back(std::forward<Args>(args)...));
+    }
+
+    // Batch unchecked append for trivially copyable types
+    [[gnu::always_inline]] void append_unchecked(const T* src, size_type count) noexcept
+    requires(std::is_trivially_copyable_v<T>)
+    {
+        CONTAINA_CHECK(count <= N - load_size());
+        VECTRA_ASSUME(count <= N - load_size());
+        if (count > 0) {
+            std::memcpy(data_ptr() + load_size(), src, count * sizeof(T));
+            store_size(static_cast<internal_size_type>(load_size() + count));
+        }
     }
 
     // Modifiers
@@ -386,89 +646,105 @@ class static_vectra
     void push_back(const value_type& value) {
         if constexpr (safety == Safety::Safe) {
             throw_if_full();
-        } else {
-            Assert(_size < N, "push_back on full container");
-            VECTRA_ASSUME(_size < N);
         }
-        copy_cref(data_ptr() + _size, value);
-        ++_size;
+        (void)unchecked_push_back(value);
     }
 
     template <Safety safety = Safety::Safe>
     void push_back(value_type&& value) {
         if constexpr (safety == Safety::Safe) {
             throw_if_full();
-        } else {
-            Assert(_size < N, "push_back on full container");
-            VECTRA_ASSUME(_size < N);
         }
-        copy_value(data_ptr() + _size, std::move(value));
-        ++_size;
+        (void)unchecked_push_back(std::move(value));
     }
 
     template <Safety safety = Safety::Safe, typename... Args>
     auto emplace_back(Args&&... args) -> reference {
         if constexpr (safety == Safety::Safe) {
             throw_if_full();
-        } else {
-            Assert(_size < N, "emplace_back on full container");
-            VECTRA_ASSUME(_size < N);
         }
-        new (data_ptr() + _size) T(std::forward<Args>(args)...);
-        ++_size;
-        return data_ptr()[_size - 1];
+        return unchecked_emplace_back(std::forward<Args>(args)...);
     }
 
     void pop_back() noexcept {
-        Assert(_size > 0, "pop_back on empty container");
-        --_size;
-        destroy_ptr(data_ptr() + _size);
+        CONTAINA_CHECK(load_size() > 0);
+        store_size(load_size() - 1U);
+        destroy_ptr(data_ptr() + load_size());
     }
 
     void clear() noexcept {
-        destroy_range(data_ptr(), data_ptr() + _size);
-        _size = 0;
+        destroy_range(data_ptr(), data_ptr() + load_size());
+        store_size(0);
+    }
+
+    // Skip zero-initialization when caller immediately overwrites the buffer
+    void resize_uninitialized(size_type count)
+    requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    {
+        throw_if_insufficient(count);
+        store_size(static_cast<internal_size_type>(count));
+    }
+
+    [[nodiscard, gnu::always_inline]] auto try_resize_uninitialized(size_type count) noexcept -> bool
+    requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    {
+        if (count > N) [[unlikely]] {
+            return false;
+        }
+        store_size(static_cast<internal_size_type>(count));
+        return true;
     }
 
     void resize(size_type count) {
-        if (count > _size) {
+        if (count > load_size()) {
             throw_if_insufficient(count);
-            construct_range(data_ptr() + _size, data_ptr() + count);
-        } else if (count < _size) {
-            destroy_range(data_ptr() + count, data_ptr() + _size);
+            construct_range(data_ptr() + load_size(), data_ptr() + count);
+        } else if (count < load_size()) {
+            destroy_range(data_ptr() + count, data_ptr() + load_size());
         }
-        _size = count;
+        store_size(static_cast<internal_size_type>(count));
     }
 
     void resize(size_type count, const value_type& value) {
-        if (count > _size) {
+        if (count > load_size()) {
             throw_if_insufficient(count);
-            construct_range_with_cref(data_ptr() + _size, data_ptr() + count, value);
-        } else if (count < _size) {
-            destroy_range(data_ptr() + count, data_ptr() + _size);
+            construct_range_with_cref(data_ptr() + load_size(), data_ptr() + count, value);
+        } else if (count < load_size()) {
+            destroy_range(data_ptr() + count, data_ptr() + load_size());
         }
-        _size = count;
+        store_size(static_cast<internal_size_type>(count));
     }
 
     void assign(size_type count, const value_type& value) {
         throw_if_insufficient(count);
-        destroy_range(data_ptr(), data_ptr() + _size);
-        _size = count;
+        if (count > 0) {
+            const auto* source = std::addressof(value);
+            const std::less<const value_type*> less;
+            if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
+                value_type snapshot(value);
+                assign(count, snapshot);
+                return;
+            }
+        }
+        destroy_range(data_ptr(), data_ptr() + load_size());
+        store_size(0);
         if (count > 0) {
             construct_range_with_cref(data_ptr(), data_ptr() + count, value);
+            store_size(static_cast<internal_size_type>(count));
         }
     }
 
     template <std::forward_iterator InputIt>
     void assign(InputIt first, InputIt last) {
         auto dist = std::distance(first, last);
-        Assert(dist >= 0, "invalid iterator range");
+        CONTAINA_CHECK(dist >= 0);
         size_type count = static_cast<size_type>(dist);
         throw_if_insufficient(count);
-        destroy_range(data_ptr(), data_ptr() + _size);
-        _size = count;
+        destroy_range(data_ptr(), data_ptr() + load_size());
+        store_size(0);
         if (count > 0) {
             copy_from_iterator(data_ptr(), first, last);
+            store_size(static_cast<internal_size_type>(count));
         }
     }
 
@@ -476,23 +752,22 @@ class static_vectra
 
     // Erase operations
     auto erase(const_iterator pos) -> iterator {
-        Assert(pos >= cbegin() && pos < cend(), "invalid iterator");
+        CONTAINA_CHECK(pos >= cbegin() && pos < cend());
         T* pos_ptr = const_cast<T*>(pos.operator->());
         destroy_ptr(pos_ptr);
-        move_range_forward(pos_ptr, pos_ptr + 1, data_ptr() + _size);
-        --_size;
+        move_range_forward(pos_ptr, pos_ptr + 1, data_ptr() + load_size());
+        store_size(load_size() - 1U);
         return iterator(pos_ptr);
     }
 
     auto erase(const_iterator first, const_iterator last) -> iterator {
-        Assert(first >= cbegin() && last <= cend(), "invalid range");
-        Assert(last >= first, "invalid range");
+        CONTAINA_CHECK(first >= cbegin() && last <= cend() && last >= first);
         T* first_ptr = const_cast<T*>(first.operator->());
         T* last_ptr = const_cast<T*>(last.operator->());
         if (first_ptr != last_ptr) {
             destroy_range(first_ptr, last_ptr);
-            move_range_forward(first_ptr, last_ptr, data_ptr() + _size);
-            _size -= static_cast<size_type>(last_ptr - first_ptr);
+            move_range_forward(first_ptr, last_ptr, data_ptr() + load_size());
+            store_size(static_cast<internal_size_type>(load_size() - static_cast<size_type>(last_ptr - first_ptr)));
         }
         return iterator(first_ptr);
     }
@@ -500,46 +775,57 @@ class static_vectra
     // Insert operations
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, const value_type& value) -> iterator {
+        const auto* source = std::addressof(value);
+        const std::less<const value_type*> less;
+        if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
+            value_type snapshot(value);
+            return insert<safety>(pos, snapshot);
+        }
         if constexpr (safety == Safety::Safe) {
             throw_if_full();
         } else {
-            Assert(_size < N, "insert on full container");
+            CONTAINA_CHECK(load_size() < N);
         }
 
         T* pos_ptr = const_cast<T*>(pos.operator->());
-        T* end_ptr = data_ptr() + _size;
+        T* end_ptr = data_ptr() + load_size();
 
         if (pos_ptr == end_ptr) {
             copy_cref(end_ptr, value);
-            ++_size;
+            store_size(load_size() + 1U);
             return iterator(pos_ptr);
         }
 
-        // Move elements backward
         if (pos_ptr < end_ptr - 1) {
             move_backward(pos_ptr + 1, pos_ptr, end_ptr);
         } else {
             move_range_forward(pos_ptr + 1, pos_ptr, end_ptr);
         }
         copy_cref(pos_ptr, value);
-        ++_size;
+        store_size(load_size() + 1U);
         return iterator(pos_ptr);
     }
 
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, value_type&& value) -> iterator {
+        const auto* source = std::addressof(value);
+        const std::less<const value_type*> less;
+        if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
+            value_type snapshot(std::move(value));
+            return insert<safety>(pos, std::move(snapshot));
+        }
         if constexpr (safety == Safety::Safe) {
             throw_if_full();
         } else {
-            Assert(_size < N, "insert on full container");
+            CONTAINA_CHECK(load_size() < N);
         }
 
         T* pos_ptr = const_cast<T*>(pos.operator->());
-        T* end_ptr = data_ptr() + _size;
+        T* end_ptr = data_ptr() + load_size();
 
         if (pos_ptr == end_ptr) {
             copy_value(end_ptr, std::move(value));
-            ++_size;
+            store_size(load_size() + 1U);
             return iterator(pos_ptr);
         }
 
@@ -549,20 +835,33 @@ class static_vectra
             move_range_forward(pos_ptr + 1, pos_ptr, end_ptr);
         }
         copy_value(pos_ptr, std::move(value));
-        ++_size;
+        store_size(load_size() + 1U);
         return iterator(pos_ptr);
     }
 
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, size_type count, const value_type& value) -> iterator {
+        if (count > 0) {
+            const auto* source = std::addressof(value);
+            const std::less<const value_type*> less;
+            if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
+                value_type snapshot(value);
+                return insert<safety>(pos, count, snapshot);
+            }
+        }
+        const size_type new_size = safe::checked_add_or_trap(load_size(), count);
         if constexpr (safety == Safety::Safe) {
-            throw_if_insufficient(_size + count);
+            throw_if_insufficient(new_size);
         } else {
-            Assert(_size + count <= N, "insert would exceed capacity");
+            CONTAINA_CHECK(new_size <= N);
         }
 
         T* pos_ptr = const_cast<T*>(pos.operator->());
-        T* end_ptr = data_ptr() + _size;
+        T* end_ptr = data_ptr() + load_size();
+
+        if (count == 0) {
+            return iterator(pos_ptr);
+        }
 
         if (pos_ptr + count >= end_ptr) {
             move_range_forward(pos_ptr + count, pos_ptr, end_ptr);
@@ -570,44 +869,46 @@ class static_vectra
             move_backward(pos_ptr + count, pos_ptr, end_ptr);
         }
         construct_range_with_cref(pos_ptr, pos_ptr + count, value);
-        _size += count;
+        store_size(static_cast<internal_size_type>(new_size));
         return iterator(pos_ptr);
     }
 
     void swap(static_vectra& other) noexcept {
-        size_type min_size = std::min(_size, other._size);
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            static_vectra tmp = *this;
+            *this = other;
+            other = tmp;
+            return;
+        }
+        size_type min_size = std::min(size(), other.size());
 
-        // Swap common elements
         for (size_type i = 0; i < min_size; ++i) {
             std::swap(data_ptr()[i], other.data_ptr()[i]);
         }
 
-        // Move extra elements
-        if (_size > other._size) {
-            (void)move_range_without_overlap(other.data_ptr() + min_size, data_ptr() + min_size, data_ptr() + _size);
-            destroy_range(data_ptr() + min_size, data_ptr() + _size);
-        } else if (other._size > _size) {
+        if (load_size() > other.load_size()) {
+            (void)move_range_without_overlap(other.data_ptr() + min_size, data_ptr() + min_size,
+                                             data_ptr() + load_size());
+            destroy_range(data_ptr() + min_size, data_ptr() + load_size());
+        } else if (other.load_size() > load_size()) {
             (void)move_range_without_overlap(data_ptr() + min_size, other.data_ptr() + min_size,
-                                             other.data_ptr() + other._size);
-            destroy_range(other.data_ptr() + min_size, other.data_ptr() + other._size);
+                                             other.data_ptr() + other.load_size());
+            destroy_range(other.data_ptr() + min_size, other.data_ptr() + other.load_size());
         }
 
-        std::swap(_size, other._size);
+        std::swap(_size_raw, other._size_raw);
     }
 
    private:
     void move_backward(T* dst, T* src, T* src_end) {
-        Assert(dst != nullptr && src != nullptr, "null pointers");
-        Assert(src < src_end, "invalid range");
+        CONTAINA_CHECK(dst != nullptr && src != nullptr && src < src_end);
 
-        size_type count = src_end - src;
+        size_type count = static_cast<size_type>(src_end - src);
         T* dst_end = dst + count - 1;
         T* src_ptr = src_end - 1;
 
         if constexpr (IsRelocatable<T>) {
-            for (size_type i = 0; i < count; ++i) {
-                *(dst_end--) = *(src_ptr--);
-            }
+            std::memmove(dst, src, count * sizeof(T));
         } else if constexpr (std::is_move_constructible_v<T>) {
             static_assert(std::is_nothrow_move_constructible_v<T>);
             while (src_ptr >= src) {
@@ -634,14 +935,10 @@ template <typename T, std::size_t N>
 auto operator==(const static_vectra<T, N>& lhs, const static_vectra<T, N>& rhs) -> bool {
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
-    // Use memcmp only for types with unique object representations (no padding)
-    if constexpr (std::has_unique_object_representations_v<T>) {
+    if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
         return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
     } else {
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            if (lhs[i] != rhs[i]) return false;
-        }
-        return true;
+        return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }
 }
 
@@ -662,14 +959,10 @@ requires(N1 != N2)
 auto operator==(const static_vectra<T, N1>& lhs, const static_vectra<T, N2>& rhs) -> bool {
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
-    // Use memcmp only for types with unique object representations (no padding)
-    if constexpr (std::has_unique_object_representations_v<T>) {
+    if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
         return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
     } else {
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            if (lhs[i] != rhs[i]) return false;
-        }
-        return true;
+        return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }
 }
 
