@@ -31,8 +31,15 @@ else()
 endif()
 
 if(CONTAINA_IS_TOP_LEVEL)
-    # Set C++ standard (C++23 for std::flat_map)
-    set(CMAKE_CXX_STANDARD 23)
+    # Default to C++26 when supported by the compiler (fallback to C++23), while respecting
+    # an explicit -DCMAKE_CXX_STANDARD=... passed by the caller.
+    if(NOT DEFINED CMAKE_CXX_STANDARD)
+        if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+            set(CMAKE_CXX_STANDARD 26)
+        else()
+            set(CMAKE_CXX_STANDARD 23)
+        endif()
+    endif()
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
 endif()

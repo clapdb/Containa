@@ -25,7 +25,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
+#include <type_traits>
+#include <version>
 
 #if !defined(CONTAINA_USE_SAFECPP) && defined(RE2_USE_SAFECPP)
 #define CONTAINA_USE_SAFECPP 1
@@ -98,7 +101,7 @@ namespace stdb::container::safe {
 #endif
 }
 
-[[nodiscard, gnu::always_inline]] inline std::size_t checked_add_or_trap(std::size_t a, std::size_t b) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr std::size_t checked_add_or_trap(std::size_t a, std::size_t b) noexcept {
     std::size_t out = 0;
     if (!checked_add_size(a, b, &out)) [[unlikely]] {
         trap();
@@ -106,7 +109,7 @@ namespace stdb::container::safe {
     return out;
 }
 
-[[nodiscard, gnu::always_inline]] inline std::size_t checked_sub_or_trap(std::size_t a, std::size_t b) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr std::size_t checked_sub_or_trap(std::size_t a, std::size_t b) noexcept {
     std::size_t out = 0;
     if (!checked_sub_size(a, b, &out)) [[unlikely]] {
         trap();
@@ -114,7 +117,7 @@ namespace stdb::container::safe {
     return out;
 }
 
-[[nodiscard, gnu::always_inline]] inline std::size_t checked_mul_or_trap(std::size_t a, std::size_t b) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr std::size_t checked_mul_or_trap(std::size_t a, std::size_t b) noexcept {
     std::size_t out = 0;
     if (!checked_mul_size(a, b, &out)) [[unlikely]] {
         trap();
@@ -123,16 +126,77 @@ namespace stdb::container::safe {
 }
 
 template <typename T>
-[[nodiscard, gnu::always_inline]] inline std::size_t checked_byte_size(std::size_t count) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr std::size_t checked_byte_size(std::size_t count) noexcept {
     return checked_mul_or_trap(count, sizeof(T));
 }
 
 template <typename T>
-[[nodiscard, gnu::always_inline]] inline std::size_t checked_range_count(const T* first, const T* last) noexcept {
+[[nodiscard, gnu::always_inline]] constexpr std::size_t checked_range_count(const T* first, const T* last) noexcept {
     if (last < first) [[unlikely]] {
         trap();
     }
     return static_cast<std::size_t>(last - first);
+}
+
+// C++26 saturation arithmetic wrappers (using <numeric> std::saturating_* when available)
+template <typename T>
+requires std::is_integral_v<T>
+[[nodiscard, gnu::always_inline]] constexpr auto saturating_add(T a, T b) noexcept -> T {
+#if defined(__cpp_lib_saturation_arithmetic) && __cpp_lib_saturation_arithmetic >= 202603L
+    return std::saturating_add(a, b);
+#elif defined(__cpp_lib_saturation_arithmetic)
+    return std::add_sat(a, b);
+#else
+    if constexpr (std::is_unsigned_v<T>) {
+        constexpr T kMax = (std::numeric_limits<T>::max)();
+        return b > kMax - a ? kMax : static_cast<T>(a + b);
+    } else {
+        constexpr T kMax = (std::numeric_limits<T>::max)();
+        constexpr T kMin = (std::numeric_limits<T>::min)();
+        if (b > 0 && a > kMax - b) return kMax;
+        if (b < 0 && a < kMin - b) return kMin;
+        return static_cast<T>(a + b);
+    }
+#endif
+}
+
+template <typename T>
+requires std::is_integral_v<T>
+[[nodiscard, gnu::always_inline]] constexpr auto saturating_sub(T a, T b) noexcept -> T {
+#if defined(__cpp_lib_saturation_arithmetic) && __cpp_lib_saturation_arithmetic >= 202603L
+    return std::saturating_sub(a, b);
+#elif defined(__cpp_lib_saturation_arithmetic)
+    return std::sub_sat(a, b);
+#else
+    if constexpr (std::is_unsigned_v<T>) {
+        return a < b ? T{0} : static_cast<T>(a - b);
+    } else {
+        constexpr T kMax = (std::numeric_limits<T>::max)();
+        constexpr T kMin = (std::numeric_limits<T>::min)();
+        if (b < 0 && a > kMax + b) return kMax;
+        if (b > 0 && a < kMin + b) return kMin;
+        return static_cast<T>(a - b);
+    }
+#endif
+}
+
+template <typename T>
+requires std::is_integral_v<T>
+[[nodiscard, gnu::always_inline]] constexpr auto saturating_mul(T a, T b) noexcept -> T {
+#if defined(__cpp_lib_saturation_arithmetic) && __cpp_lib_saturation_arithmetic >= 202603L
+    return std::saturating_mul(a, b);
+#elif defined(__cpp_lib_saturation_arithmetic)
+    return std::mul_sat(a, b);
+#else
+    if constexpr (std::is_unsigned_v<T>) {
+        constexpr T kMax = (std::numeric_limits<T>::max)();
+        return (a != 0 && b > kMax / a) ? kMax : static_cast<T>(a * b);
+    } else {
+        T out{};
+        if (!__builtin_mul_overflow(a, b, &out)) return out;
+        return ((a < 0) == (b < 0)) ? (std::numeric_limits<T>::max)() : (std::numeric_limits<T>::min)();
+    }
+#endif
 }
 
 [[nodiscard, gnu::always_inline]] inline bool ptr_within(const void* base, std::size_t capacity_bytes, const void* ptr,

@@ -46,6 +46,12 @@ jobs:
             build_type: Release
             cxx_flags: "-stdlib=libc++"
             apt: clang libc++-dev libc++abi-dev
+          - name: Clang / libc++ / C++26
+            cxx: clang++
+            build_type: Release
+            cxx_std: "26"
+            cxx_flags: "-stdlib=libc++"
+            apt: clang libc++-dev libc++abi-dev
 
     steps:
     - uses: actions/checkout@v7
@@ -59,11 +65,21 @@ jobs:
 
     - name: Configure
       run: |
+        STD_ARGS=""
+        if [ -n "${{ matrix.cxx_std }}" ]; then
+          STD_ARGS="-DCMAKE_CXX_STANDARD=${{ matrix.cxx_std }} -DCONTAINA_CXX_STANDARD=${{ matrix.cxx_std }}"
+        fi
         cmake -S . -B build \
           -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-          -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}"
+          -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}" \
+          $STD_ARGS
+        if [ -n "${{ matrix.cxx_std }}" ]; then
+          grep -Eq -- "-std=(c|gnu)\+\+(26|2c)" build/tests/CMakeFiles/containa_test.dir/flags.make || {
+            echo "C++26 standard flag missing in flags.make"; exit 1;
+          }
+        fi
 
     # By name, explicitly. containa_test is EXCLUDE_FROM_ALL so that a project vendoring us through
     # add_subdirectory() does not have to build our tests -- which also means `cmake --build .` skips
