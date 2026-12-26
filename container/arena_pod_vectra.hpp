@@ -362,7 +362,7 @@ class arena_pod_vectra
     }
 
     // SIMD-accelerated linear search and count
-    [[nodiscard]] auto find(const T& value) noexcept -> iterator {
+    [[nodiscard]] auto find(const T& value) noexcept(noexcept(*_data == value)) -> iterator {
         const std::uint32_t sz = load_size();
         if constexpr (simd::is_simd_comparable_v<T>) {
             return _data + simd::simd_find(_data, sz, value);
@@ -374,7 +374,7 @@ class arena_pod_vectra
         }
     }
 
-    [[nodiscard]] auto find(const T& value) const noexcept -> const_iterator {
+    [[nodiscard]] auto find(const T& value) const noexcept(noexcept(*_data == value)) -> const_iterator {
         const std::uint32_t sz = load_size();
         if constexpr (simd::is_simd_comparable_v<T>) {
             return _data + simd::simd_find(_data, sz, value);
@@ -386,7 +386,7 @@ class arena_pod_vectra
         }
     }
 
-    [[nodiscard]] auto contains(const T& value) const noexcept -> bool {
+    [[nodiscard]] auto contains(const T& value) const noexcept(noexcept(*_data == value)) -> bool {
         const std::uint32_t sz = load_size();
         if constexpr (simd::is_simd_comparable_v<T>) {
             return simd::simd_find(_data, sz, value) < sz;
@@ -398,7 +398,7 @@ class arena_pod_vectra
         }
     }
 
-    [[nodiscard]] auto count(const T& value) const noexcept -> size_type {
+    [[nodiscard]] auto count(const T& value) const noexcept(noexcept(*_data == value)) -> size_type {
         const std::uint32_t sz = load_size();
         if constexpr (simd::is_simd_comparable_v<T>) {
             return simd::simd_count(_data, sz, value);
@@ -521,7 +521,8 @@ class arena_pod_vectra
     }
 
     template <typename... Args>
-    [[gnu::always_inline]] auto unchecked_emplace_back(Args&&... args) noexcept -> reference {
+    [[gnu::always_inline]] auto unchecked_emplace_back(Args&&... args) noexcept(
+      std::is_nothrow_constructible_v<T, Args...>) -> reference {
         const std::uint32_t sz = load_size();
         CONTAINA_CHECK(sz < load_cap());
         VECTRA_ASSUME(sz < load_cap());

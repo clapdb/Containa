@@ -403,7 +403,7 @@ class static_vectra
     [[nodiscard]] auto crend() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(cbegin()); }
 
     // SIMD-accelerated search operations
-    [[nodiscard]] auto find(const_reference value) noexcept -> iterator {
+    [[nodiscard]] auto find(const_reference value) noexcept(noexcept(*data_ptr() == value)) -> iterator {
         if constexpr (simd::is_simd_comparable_v<T>) {
             std::size_t idx = simd::simd_find(data_ptr(), load_size(), value);
             return iterator(data_ptr() + idx);
@@ -415,7 +415,7 @@ class static_vectra
         }
     }
 
-    [[nodiscard]] auto find(const_reference value) const noexcept -> const_iterator {
+    [[nodiscard]] auto find(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> const_iterator {
         if constexpr (simd::is_simd_comparable_v<T>) {
             std::size_t idx = simd::simd_find(data_ptr(), load_size(), value);
             return const_iterator(data_ptr() + idx);
@@ -427,7 +427,7 @@ class static_vectra
         }
     }
 
-    [[nodiscard]] auto contains(const_reference value) const noexcept -> bool {
+    [[nodiscard]] auto contains(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> bool {
         if constexpr (simd::is_simd_comparable_v<T>) {
             return simd::simd_find(data_ptr(), load_size(), value) < load_size();
         } else {
@@ -438,7 +438,7 @@ class static_vectra
         }
     }
 
-    [[nodiscard]] auto count(const_reference value) const noexcept -> size_type {
+    [[nodiscard]] auto count(const_reference value) const noexcept(noexcept(*data_ptr() == value)) -> size_type {
         if constexpr (simd::is_simd_comparable_v<T>) {
             return simd::simd_count(data_ptr(), load_size(), value);
         } else {

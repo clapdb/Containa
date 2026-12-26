@@ -796,7 +796,7 @@ class small_vectra
     [[nodiscard]] auto crend() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(cbegin()); }
 
     // SIMD-accelerated search operations
-    [[nodiscard]] auto find(const_reference value) noexcept -> iterator {
+    [[nodiscard]] auto find(const_reference value) noexcept(noexcept(*raw_data() == value)) -> iterator {
         T* d = raw_data();
         const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
@@ -810,7 +810,7 @@ class small_vectra
         }
     }
 
-    [[nodiscard]] auto find(const_reference value) const noexcept -> const_iterator {
+    [[nodiscard]] auto find(const_reference value) const noexcept(noexcept(*raw_data() == value)) -> const_iterator {
         const T* d = raw_data();
         const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
@@ -824,7 +824,7 @@ class small_vectra
         }
     }
 
-    [[nodiscard]] auto contains(const_reference value) const noexcept -> bool {
+    [[nodiscard]] auto contains(const_reference value) const noexcept(noexcept(*raw_data() == value)) -> bool {
         const T* d = raw_data();
         const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
@@ -837,7 +837,7 @@ class small_vectra
         }
     }
 
-    [[nodiscard]] auto count(const_reference value) const noexcept -> size_type {
+    [[nodiscard]] auto count(const_reference value) const noexcept(noexcept(*raw_data() == value)) -> size_type {
         const T* d = raw_data();
         const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {

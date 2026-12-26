@@ -1338,6 +1338,77 @@ TEST_CASE("db_vectors::constructor_exception_safety_and_no_leak") {
         CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
     }
 }
+
+TEST_CASE("db_vectors::conditional_noexcept_emplace_and_search") {
+    // 1. unchecked_emplace_back conditional noexcept on pod_vectra & arena_pod_vectra
+    {
+        pod_vectra<ThrowingDefaultPod> pv;
+        pod_vectra<std::uint32_t> u32_pv;
+        static_assert(!noexcept(pv.unchecked_emplace_back()));
+        static_assert(noexcept(u32_pv.unchecked_emplace_back(1U)));
+
+        pv.reserve(1);
+        ThrowingDefaultPod::reset(0);
+        CHECK_THROWS_AS((void)pv.unchecked_emplace_back(), std::runtime_error);
+        CHECK_EQ(pv.size(), 0U);
+
+        std::array<std::byte, 1024> arena_buf;
+        std::pmr::monotonic_buffer_resource mr(arena_buf.data(), arena_buf.size(), std::pmr::null_memory_resource());
+        arena_pod_vectra<ThrowingDefaultPod> av(&mr);
+        arena_pod_vectra<std::uint32_t> u32_av(&mr);
+        static_assert(!noexcept(av.unchecked_emplace_back()));
+        static_assert(noexcept(u32_av.unchecked_emplace_back(1U)));
+
+        av.reserve(1);
+        ThrowingDefaultPod::reset(0);
+        CHECK_THROWS_AS((void)av.unchecked_emplace_back(), std::runtime_error);
+        CHECK_EQ(av.size(), 0U);
+    }
+
+    // 2. find / contains / count conditional noexcept on throwing operator==
+    {
+        struct ThrowingEqPod
+        {
+            int x;
+            auto operator==(const ThrowingEqPod& other) const -> bool {
+                if (x == 99 || other.x == 99) {
+                    throw std::runtime_error("eq boom");
+                }
+                return x == other.x;
+            }
+        };
+        static_assert(std::is_trivially_copyable_v<ThrowingEqPod>);
+
+        auto check_search = []<typename Vec>(Vec& v) {
+            const ThrowingEqPod needle{99};
+            static_assert(!noexcept(v.find(needle)));
+            static_assert(!noexcept(v.contains(needle)));
+            static_assert(!noexcept(v.count(needle)));
+            v.push_back(ThrowingEqPod{1});
+            CHECK_THROWS_AS((void)v.find(needle), std::runtime_error);
+            CHECK_THROWS_AS((void)v.contains(needle), std::runtime_error);
+            CHECK_THROWS_AS((void)v.count(needle), std::runtime_error);
+        };
+
+        pod_vectra<ThrowingEqPod> pv;
+        check_search(pv);
+        pod_vectra<std::uint32_t> u32_pv;
+        static_assert(noexcept(u32_pv.find(1U)));
+        static_assert(noexcept(u32_pv.contains(1U)));
+        static_assert(noexcept(u32_pv.count(1U)));
+
+        std::array<std::byte, 1024> arena_buf;
+        std::pmr::monotonic_buffer_resource mr(arena_buf.data(), arena_buf.size(), std::pmr::null_memory_resource());
+        arena_pod_vectra<ThrowingEqPod> av(&mr);
+        check_search(av);
+
+        static_vectra<ThrowingEqPod, 4> sv;
+        check_search(sv);
+
+        small_vectra<ThrowingEqPod, 4> sm;
+        check_search(sm);
+    }
+}
 #endif
 
 // NOLINTEND
