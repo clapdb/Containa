@@ -24,6 +24,9 @@ add_bench_target(boolean_vector_bench boolean_vector_bench.cc)
 # Container benchmarks (small_vectra, devectra, ring_buffer)
 add_bench_target(container_bench container_bench.cc)
 
+# Database vector benchmarks (static_vectra, small_vectra, pod_vectra, arena_pod_vectra vs std::vector)
+add_bench_target(db_vectors_bench db_vectors_bench.cc)
+
 # Chunked vector benchmarks (chunked_vectra vs std::vector vs std::deque)
 add_bench_target(chunked_vectra_bench chunked_vectra_bench.cc)
 

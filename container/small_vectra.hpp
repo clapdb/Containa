@@ -15,34 +15,48 @@
  */
 
 #pragma once
-#include <cstring>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <memory_resource>
+#include <type_traits>
 
 #include "container_base.hpp"
+#include "safecpp_containa.hpp"
 
 namespace stdb::container {
 
 /*
- * small_vectra is a vector-like container with inline storage optimization.
- * It stores up to N elements inline (no heap allocation), and automatically
- * switches to heap allocation when capacity exceeds N.
+ * small_vectra is a compact union-based Small Buffer Optimized (SBO) vector.
  *
- * Template parameters:
- *   T - Element type
- *   N - Number of elements to store inline (default: calculated from 64 bytes)
- *   Alloc - Allocator type (for API compatibility, currently unused)
+ * Layout (no self-referential pointers):
+ *   union Storage {
+ *       struct { T* ptr; uint32_t cap; } heap;       // 16B
+ *       alignas(T) std::byte inline_buf[N * sizeof(T)];
+ *   };
+ *   uint32_t load_sf();                         // bit 0 = is_heap, bits [1..31] = size
+ *   [[no_unique_address]] Alloc _alloc;
  *
- * Key features:
- *   - Zero heap allocation for small sizes (≤ N elements)
- *   - Automatic transition to heap when capacity > N
- *   - Same API as vectra/std::vector
- *   - Supports Safe/Unsafe modes like vectra
+ * Key properties:
+ *   - Compact footprint: small_vectra<uint32_t, 4>, small_vectra<uint64_t, 2>, and
+ *     small_vectra<uint8_t, 16> are all 24 bytes — identical to std::vector, with ZERO
+ *     heap allocation while size <= N.
+ *   - Default construction writes a single 32-bit zero (no self-referential pointer setup).
+ *   - Inline-to-inline move for trivially copyable T is a flat memcpy with no pointer fixups.
+ *   - Supports PMR allocators, aliased insert/assign/resize, -fno-exceptions, and safecpp.
+ *   - Hot-path database APIs: resize_uninitialized, append_uninitialized, unchecked_push_back,
+ *     and fast memcpy batch append for trivially copyable types.
  */
 template <typename T, std::size_t N = (sizeof(T) >= 64 ? 1 : 64 / sizeof(T)), typename Alloc = std::allocator<T>>
 class small_vectra
 {
+    static_assert(N > 0, "small_vectra inline capacity N must be greater than 0");
+    static_assert(N <= (std::numeric_limits<std::uint32_t>::max() >> 1U),
+                  "small_vectra inline capacity N exceeds 31-bit size limit");
+
    public:
     using size_type = std::size_t;
     using value_type = T;
@@ -58,136 +72,191 @@ class small_vectra
 
    private:
     using AllocTraits = std::allocator_traits<Alloc>;
+    // Bit 31 encodes heap mode so unsigned `(sf < N)` simultaneously verifies
+    // "inline AND has capacity" in a single compare with zero shift/mask.
+    static constexpr std::uint32_t kHeapFlag = std::uint32_t{1} << 31U;
+    static constexpr std::uint32_t kSizeMask = kHeapFlag - 1U;
+    static constexpr std::uint32_t kSizeStep = 1U;
+    static constexpr size_type kMaxElements = std::min<size_type>(kSizeMask, kFastVectorMaxSize / sizeof(T));
 
-    // Inline storage - properly aligned for T
-    alignas(T) std::byte _inline_storage[N * sizeof(T)];
+    struct EmptyTag
+    {};
 
-    T* _start;   // buffer start
-    T* _finish;  // valid end (one past last element)
-    T* _edge;    // buffer end (capacity boundary)
+    struct HeapRepr
+    {
+        T* ptr;
+        std::uint32_t cap;
+    };
+
+    union Storage
+    {
+        EmptyTag empty;
+        HeapRepr heap;
+        alignas(T) std::byte inline_buf[N * sizeof(T)];
+
+        constexpr Storage() noexcept : empty{} {}
+        ~Storage() noexcept {}
+    };
+
+    enum class SizeFlag32 : std::uint32_t
+    {
+    };
+
+    Storage _storage;
+    SizeFlag32 _size_and_flag_raw{0};
     [[no_unique_address]] Alloc _alloc;
 
-    [[nodiscard, gnu::always_inline]] auto inline_ptr() noexcept -> T* { return reinterpret_cast<T*>(_inline_storage); }
-
-    [[nodiscard, gnu::always_inline]] auto inline_ptr() const noexcept -> const T* {
-        return reinterpret_cast<const T*>(_inline_storage);
+    [[nodiscard, gnu::always_inline]] constexpr auto load_sf() const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(_size_and_flag_raw);
+    }
+    [[gnu::always_inline]] constexpr void store_sf(std::uint32_t v) noexcept {
+        _size_and_flag_raw = static_cast<SizeFlag32>(v);
     }
 
-    [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool {
-        return _start == reinterpret_cast<const T*>(_inline_storage);
+    [[nodiscard, gnu::always_inline]] static constexpr auto pack_size_flag(std::uint32_t sz, bool is_heap) noexcept
+      -> std::uint32_t {
+        return sz | (is_heap ? kHeapFlag : 0U);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto is_heap() const noexcept -> bool {
+        return static_cast<std::int32_t>(load_sf()) < 0;
+    }
+
+    [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool { return !is_heap(); }
+
+    [[nodiscard, gnu::always_inline]] auto size_u32() const noexcept -> std::uint32_t { return load_sf() & kSizeMask; }
+
+    [[nodiscard, gnu::always_inline]] auto cap_u32() const noexcept -> std::uint32_t {
+        return is_heap() ? _storage.heap.cap : static_cast<std::uint32_t>(N);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto inline_ptr() noexcept -> T* {
+        return reinterpret_cast<T*>(_storage.inline_buf);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto inline_ptr() const noexcept -> const T* {
+        return reinterpret_cast<const T*>(_storage.inline_buf);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto raw_data() noexcept -> T* {
+        return is_heap() ? _storage.heap.ptr : inline_ptr();
+    }
+
+    [[nodiscard, gnu::always_inline]] auto raw_data() const noexcept -> const T* {
+        return is_heap() ? _storage.heap.ptr : inline_ptr();
+    }
+
+    [[gnu::always_inline]] static void check_max_size(size_type count) {
+        if (count > kMaxElements) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("small_vectra: capacity exceeds max_size");
+        }
     }
 
     void allocate_heap(size_type cap) {
         CONTAINA_CHECK(cap > N);
-        if (cap > max_size()) [[unlikely]] {
-            CONTAINA_THROW_LENGTH_ERROR("small_vectra: capacity exceeds max_size");
+        check_max_size(cap);
+        T* ptr = AllocTraits::allocate(_alloc, cap);
+        _storage.heap.ptr = ptr;
+        _storage.heap.cap = static_cast<std::uint32_t>(cap);
+    }
+
+    void free_heap_raw(T* ptr, std::uint32_t cap) noexcept { AllocTraits::deallocate(_alloc, ptr, cap); }
+
+    [[gnu::noinline, gnu::cold]] void destroy_and_free_heap() noexcept {
+        if constexpr (NeedsCleanUp<T>) {
+            const std::uint32_t sz = size_u32();
+            if (sz > 0) {
+                destroy_range(_storage.heap.ptr, _storage.heap.ptr + sz);
+            }
         }
-        (void)safe::checked_byte_size<T>(cap);
-        _start = AllocTraits::allocate(_alloc, cap);
-        _edge = _start + cap;
+        free_heap_raw(_storage.heap.ptr, _storage.heap.cap);
     }
 
     void free_heap() noexcept {
-        if (!is_inline()) {
-            AllocTraits::deallocate(_alloc, _start, capacity());
+        if (is_heap()) {
+            free_heap_raw(_storage.heap.ptr, _storage.heap.cap);
+            store_sf(0);
         }
     }
 
-    // Migrate from inline to heap storage
-    void migrate_to_heap(size_type new_cap) {
-        Assert(is_inline(), "migrate_to_heap should only be called when inline");
-        Assert(new_cap > N, "new_cap should be larger than inline capacity");
+    [[nodiscard]] auto compute_next_capacity(size_type min_required = 0) const noexcept -> size_type {
+        const size_type cap = capacity();
+        size_type next = (cap < N) ? (N * 2U) : (cap * 2U);
+        if (next < min_required) {
+            next = min_required;
+        }
+        if (next > kMaxElements) {
+            next = kMaxElements;
+        }
+        return next;
+    }
 
-        T* old_start = _start;
-        T* old_finish = _finish;
-        size_type old_size = size();
+    [[gnu::noinline, gnu::cold]] void grow_buffer(size_type new_cap) {
+        check_max_size(new_cap);
+        CONTAINA_CHECK(new_cap > capacity());
 
-        allocate_heap(new_cap);
-        _finish = _start + old_size;
+        const std::uint32_t old_size = size_u32();
+        const bool was_heap = is_heap();
+        T* old_data = was_heap ? _storage.heap.ptr : inline_ptr();
+        const std::uint32_t old_cap = was_heap ? _storage.heap.cap : static_cast<std::uint32_t>(N);
 
+        T* new_data = AllocTraits::allocate(_alloc, new_cap);
         if (old_size > 0) {
-            (void)move_range_without_overlap(_start, old_start, old_finish);
-            destroy_range(old_start, old_finish);
+            (void)move_range_without_overlap(new_data, old_data, old_data + old_size);
+            destroy_range(old_data, old_data + old_size);
+        }
+
+        _storage.heap.ptr = new_data;
+        _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
+        store_sf(pack_size_flag(old_size, true));
+
+        if (was_heap) {
+            free_heap_raw(old_data, old_cap);
         }
     }
 
-    // Reallocate heap storage with existing data (grow only)
-    void realloc_heap(size_type new_cap) {
-        Assert(!is_inline(), "realloc_heap should only be called when on heap");
-        Assert(new_cap > capacity(), "new_cap should be larger than current capacity");
+    [[gnu::noinline, gnu::cold]] void shrink_heap(size_type new_cap) {
+        CONTAINA_CHECK(is_heap());
+        const std::uint32_t old_size = size_u32();
+        const std::uint32_t old_cap = _storage.heap.cap;
+        CONTAINA_CHECK(new_cap >= old_size && new_cap < old_cap);
 
-        T* old_start = _start;
-        T* old_finish = _finish;
-        size_type old_size = size();
-        size_type old_cap = capacity();
-
-        allocate_heap(new_cap);
-        _finish = _start + old_size;
-
+        T* old_data = _storage.heap.ptr;
+        T* new_data = AllocTraits::allocate(_alloc, new_cap);
         if (old_size > 0) {
-            (void)move_range_without_overlap(_start, old_start, old_finish);
-            destroy_range(old_start, old_finish);
+            (void)move_range_without_overlap(new_data, old_data, old_data + old_size);
+            destroy_range(old_data, old_data + old_size);
         }
-        AllocTraits::deallocate(_alloc, old_start, old_cap);
+
+        _storage.heap.ptr = new_data;
+        _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
+        free_heap_raw(old_data, old_cap);
     }
 
-    // Shrink heap storage to fit current size
-    void shrink_heap(size_type new_cap) {
-        Assert(!is_inline(), "shrink_heap should only be called when on heap");
-        Assert(new_cap >= size(), "new_cap should be at least current size");
-        Assert(new_cap < capacity(), "new_cap should be smaller than current capacity");
-
-        T* old_start = _start;
-        T* old_finish = _finish;
-        size_type old_size = size();
-        size_type old_cap = capacity();
-
-        _start = AllocTraits::allocate(_alloc, new_cap);
-        _edge = _start + new_cap;
-        _finish = _start + old_size;
-
-        if (old_size > 0) {
-            (void)move_range_without_overlap(_start, old_start, old_finish);
-            destroy_range(old_start, old_finish);
-        }
-        AllocTraits::deallocate(_alloc, old_start, old_cap);
-    }
-
-    // Reallocate (handles both inline->heap and heap->larger heap)
-    void realloc_with_old_data(size_type new_cap) {
-        if (is_inline()) {
-            migrate_to_heap(new_cap);
-        } else {
-            realloc_heap(new_cap);
-        }
-    }
-
-    // Reallocate and emplace an element at the end
-    // Order: allocate -> construct new element -> relocate old elements -> deallocate
-    // This order is cache-friendly (writes to new buffer are sequential)
+    // Reallocate and emplace an element at the end.
+    // Constructs the new element BEFORE moving/destroying old elements so aliased push_back(v[0]) is safe.
     template <typename... Args>
-    void realloc_and_emplace_back(size_type new_cap, Args&&... args) {
-        T* old_start = _start;
-        T* old_finish = _finish;
-        size_type old_size = static_cast<size_type>(old_finish - old_start);
-        size_type old_cap = capacity();
-        bool was_inline = is_inline();
+    [[gnu::noinline, gnu::cold]] void realloc_and_emplace_back(size_type new_cap, Args&&... args) {
+        const std::uint32_t old_size = size_u32();
+        if (new_cap <= old_size) {
+            check_max_size(static_cast<size_type>(old_size) + 1U);
+            new_cap = static_cast<size_type>(old_size) + 1U;
+        }
+        check_max_size(new_cap);
 
-        // Allocate new buffer
-        T* new_start = AllocTraits::allocate(_alloc, new_cap);
+        const bool was_heap = is_heap();
+        T* old_data = was_heap ? _storage.heap.ptr : inline_ptr();
+        const std::uint32_t old_cap = was_heap ? _storage.heap.cap : static_cast<std::uint32_t>(N);
 
-        // Construct new element first (at the end position)
-        T* new_finish = new_start + old_size;
-        AllocTraits::construct(_alloc, new_finish, std::forward<Args>(args)...);
-        ++new_finish;
+        T* new_data = AllocTraits::allocate(_alloc, new_cap);
+        AllocTraits::construct(_alloc, new_data + old_size, std::forward<Args>(args)...);
 
-        // Relocate old elements to new buffer
         if (old_size > 0) {
             if constexpr (IsRelocatable<T>) {
-                std::memcpy(new_start, old_start, safe::checked_byte_size<T>(old_size));
+                std::memcpy(new_data, old_data, static_cast<size_type>(old_size) * sizeof(T));
             } else {
-                T* dst = new_start;
-                for (T* src = old_start; src != old_finish; ++src, ++dst) {
+                T* dst = new_data;
+                for (T* src = old_data; src != old_data + old_size; ++src, ++dst) {
                     AllocTraits::construct(_alloc, dst, std::move(*src));
                     if constexpr (NeedsCleanUp<T>) {
                         AllocTraits::destroy(_alloc, src);
@@ -196,371 +265,342 @@ class small_vectra
             }
         }
 
-        // Update pointers
-        _start = new_start;
-        _finish = new_finish;
-        _edge = new_start + new_cap;
+        _storage.heap.ptr = new_data;
+        _storage.heap.cap = static_cast<std::uint32_t>(new_cap);
+        store_sf(pack_size_flag(old_size + 1U, true));
 
-        // Free old buffer if on heap
-        if (!was_inline) {
-            AllocTraits::deallocate(_alloc, old_start, old_cap);
+        if (was_heap) {
+            free_heap_raw(old_data, old_cap);
         }
     }
 
-    // Growth factor: 2x (matches libstdc++ std::vector for better performance)
-    [[nodiscard]] auto compute_next_capacity() const -> size_type {
-        auto cap = capacity();
-        const auto max_cap = max_size();
-        if (cap >= max_cap) [[unlikely]] {
-            CONTAINA_THROW_LENGTH_ERROR("small_vectra: capacity overflow");
-        }
-        // Use 2x growth for better amortized performance
-        // For inline->heap transition, at least 2*N
-        size_type next_cap = 0;
-        if (cap < N) {
-            if (!safe::checked_mul_size(N, 2, &next_cap) || next_cap > max_cap) {
-                return max_cap;
+    void move_from_other(small_vectra& other) noexcept {
+        if (other.is_inline()) {
+            const std::uint32_t other_size = other.size_u32();
+            if (other_size > 0) {
+                (void)move_range_without_overlap(inline_ptr(), other.inline_ptr(), other.inline_ptr() + other_size);
+                destroy_range(other.inline_ptr(), other.inline_ptr() + other_size);
             }
-            return next_cap;
+            store_sf(pack_size_flag(other_size, false));
+            other.store_sf(0);
+        } else {
+            _storage.heap = other._storage.heap;
+            store_sf(other.load_sf());
+            other.store_sf(0);
         }
-        if (!safe::checked_mul_size(cap, 2, &next_cap) || next_cap > max_cap) {
-            return max_cap;
-        }
-        return next_cap;
     }
 
    public:
-    // Default constructor - uses inline storage
-    constexpr small_vectra() noexcept
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc() {}
+    // Default constructor — single 32-bit zero store
+    constexpr small_vectra() noexcept : _storage(), _size_and_flag_raw{0}, _alloc() {}
 
     // Allocator-only constructor (required for PMR support)
-    constexpr explicit small_vectra(const Alloc& alloc) noexcept
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc(alloc) {}
+    constexpr explicit small_vectra(const Alloc& alloc) noexcept : _storage(), _size_and_flag_raw{0}, _alloc(alloc) {}
 
-    // Constructor with size
+    // Constructor with size (value-initialized)
     explicit small_vectra(size_type count) : small_vectra() {
+        check_max_size(count);
+        T* dst = inline_ptr();
+        bool heap = false;
         if (count > N) {
             allocate_heap(count);
+            dst = _storage.heap.ptr;
+            heap = true;
         }
-        _finish = _start + count;
         if (count > 0) {
-            construct_range(_start, _finish);
+            construct_range(dst, dst + count);
         }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), heap));
     }
 
     // Constructor with size and value
     small_vectra(size_type count, const T& value) : small_vectra() {
+        check_max_size(count);
+        T* dst = inline_ptr();
+        bool heap = false;
         if (count > N) {
             allocate_heap(count);
+            dst = _storage.heap.ptr;
+            heap = true;
         }
-        _finish = _start + count;
         if (count > 0) {
-            construct_range_with_cref(_start, _finish, value);
+            construct_range_with_cref(dst, dst + count, value);
         }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), heap));
+    }
+
+    // Constructor with size, value, and allocator
+    small_vectra(size_type count, const T& value, const Alloc& alloc) : small_vectra(alloc) {
+        check_max_size(count);
+        T* dst = inline_ptr();
+        bool heap = false;
+        if (count > N) {
+            allocate_heap(count);
+            dst = _storage.heap.ptr;
+            heap = true;
+        }
+        if (count > 0) {
+            construct_range_with_cref(dst, dst + count, value);
+        }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), heap));
     }
 
     // Constructor from iterators
     template <std::forward_iterator InputIt>
     small_vectra(InputIt first, InputIt last) : small_vectra() {
         auto dist = std::distance(first, last);
-        Assert(dist >= 0, "invalid iterator range");
+        CONTAINA_CHECK(dist >= 0);
         size_type count = static_cast<size_type>(dist);
-
+        check_max_size(count);
+        T* dst = inline_ptr();
+        bool heap = false;
         if (count > N) {
             allocate_heap(count);
+            dst = _storage.heap.ptr;
+            heap = true;
         }
         if (count > 0) {
-            copy_from_iterator(_start, first, last);
-            _finish = _start + count;
+            copy_from_iterator(dst, first, last);
         }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), heap));
     }
 
     // Constructor from initializer list
     small_vectra(std::initializer_list<T> init) : small_vectra(init.begin(), init.end()) {}
 
-    // Copy constructor
+    // Copy constructor — fast inline-to-inline path avoids heap check/branch
     small_vectra(const small_vectra& other)
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc(AllocTraits::select_on_container_copy_construction(other._alloc)) {
-        size_type other_size = other.size();
+        : _storage(), _size_and_flag_raw{0}, _alloc(AllocTraits::select_on_container_copy_construction(other._alloc)) {
+        const std::uint32_t other_sf = other.load_sf();
+        if (static_cast<std::int32_t>(other_sf) >= 0) [[likely]] {
+            if (other_sf > 0) {
+                copy_range(inline_ptr(), other.inline_ptr(), other.inline_ptr() + other_sf);
+                store_sf(other_sf);
+            }
+            return;
+        }
+        const std::uint32_t other_size = other_sf & kSizeMask;
+        T* dst = inline_ptr();
+        bool heap = false;
         if (other_size > N) {
             allocate_heap(other_size);
+            dst = _storage.heap.ptr;
+            heap = true;
         }
         if (other_size > 0) {
-            copy_range(_start, other._start, other._finish);
-            _finish = _start + other_size;
+            const T* src = other._storage.heap.ptr;
+            copy_range(dst, src, src + other_size);
         }
+        store_sf(pack_size_flag(other_size, heap));
     }
 
     // Allocator-extended copy constructor (required for PMR support)
-    small_vectra(const small_vectra& other, const Alloc& alloc)
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc(alloc) {
-        size_type other_size = other.size();
+    small_vectra(const small_vectra& other, const Alloc& alloc) : _storage(), _size_and_flag_raw{0}, _alloc(alloc) {
+        const std::uint32_t other_size = other.size_u32();
+        T* dst = inline_ptr();
+        bool heap = false;
         if (other_size > N) {
             allocate_heap(other_size);
+            dst = _storage.heap.ptr;
+            heap = true;
         }
         if (other_size > 0) {
-            copy_range(_start, other._start, other._finish);
-            _finish = _start + other_size;
+            const T* src = other.raw_data();
+            copy_range(dst, src, src + other_size);
         }
+        store_sf(pack_size_flag(other_size, heap));
     }
 
     // Move constructor
-    small_vectra(small_vectra&& other) noexcept
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc(std::move(other._alloc)) {
-        if (other.is_inline()) {
-            // Move elements from other's inline storage to our inline storage
-            size_type other_size = other.size();
-            if (other_size > 0) {
-                (void)move_range_without_overlap(_start, other._start, other._finish);
-                destroy_range(other._start, other._finish);
-                _finish = _start + other_size;
-            }
-            other._finish = other._start;
-        } else {
-            // Steal the heap pointer
-            _start = other._start;
-            _finish = other._finish;
-            _edge = other._edge;
-            // Reset other to inline state
-            other._start = other.inline_ptr();
-            other._finish = other._start;
-            other._edge = other._start + N;
-        }
+    small_vectra(small_vectra&& other) noexcept : _storage(), _size_and_flag_raw{0}, _alloc(std::move(other._alloc)) {
+        move_from_other(other);
     }
 
     // Allocator-extended move constructor (required for PMR support)
-    small_vectra(small_vectra&& other, const Alloc& alloc)
-        : _start(reinterpret_cast<T*>(_inline_storage)),
-          _finish(reinterpret_cast<T*>(_inline_storage)),
-          _edge(reinterpret_cast<T*>(_inline_storage) + N),
-          _alloc(alloc) {
+    small_vectra(small_vectra&& other, const Alloc& alloc) : _storage(), _size_and_flag_raw{0}, _alloc(alloc) {
         if constexpr (AllocTraits::is_always_equal::value) {
-            // Allocators are always equal, can steal heap resources
             move_from_other(other);
         } else {
             if (_alloc == other._alloc) {
-                // Allocators are equal, can steal heap resources
                 move_from_other(other);
             } else {
-                // Allocators differ, must move elements individually
-                size_type other_size = other.size();
+                const std::uint32_t other_size = other.size_u32();
+                T* dst = inline_ptr();
+                bool heap = false;
                 if (other_size > N) {
                     allocate_heap(other_size);
+                    dst = _storage.heap.ptr;
+                    heap = true;
                 }
                 if (other_size > 0) {
-                    (void)move_range_without_overlap(_start, other._start, other._finish);
-                    destroy_range(other._start, other._finish);
-                    _finish = _start + other_size;
+                    T* src = other.raw_data();
+                    (void)move_range_without_overlap(dst, src, src + other_size);
+                    destroy_range(src, src + other_size);
                 }
-                other._finish = other._start;
+                store_sf(pack_size_flag(other_size, heap));
+                // Keep other's heap buffer valid (empty) if it was on heap, or empty inline
+                other.store_sf(pack_size_flag(0, other.is_heap()));
             }
         }
     }
 
-private:
-    // Helper for move constructor when allocators are equal
-    void move_from_other(small_vectra& other) noexcept {
-        if (other.is_inline()) {
-            size_type other_size = other.size();
-            if (other_size > 0) {
-                (void)move_range_without_overlap(_start, other._start, other._finish);
-                destroy_range(other._start, other._finish);
-                _finish = _start + other_size;
-            }
-            other._finish = other._start;
-        } else {
-            _start = other._start;
-            _finish = other._finish;
-            _edge = other._edge;
-            other._start = other.inline_ptr();
-            other._finish = other._start;
-            other._edge = other._start + N;
-        }
-    }
-
-public:
-
-    // Copy assignment
+    // Copy assignment — fast inline-to-inline path avoids heap branches
     auto operator=(const small_vectra& other) -> small_vectra& {
         if (this == &other) [[unlikely]] {
             return *this;
         }
 
-        size_type other_size = other.size();
+        const std::uint32_t cur_sf = load_sf();
+        const std::uint32_t other_sf = other.load_sf();
+        if (static_cast<std::int32_t>(cur_sf | other_sf) >= 0) [[likely]] {
+            if constexpr (AllocTraits::propagate_on_container_copy_assignment::value) {
+                _alloc = other._alloc;
+            }
+            if constexpr (NeedsCleanUp<T>) {
+                if (cur_sf > 0) {
+                    destroy_range(inline_ptr(), inline_ptr() + cur_sf);
+                }
+            }
+            if (other_sf > 0) {
+                copy_range(inline_ptr(), other.inline_ptr(), other.inline_ptr() + other_sf);
+            }
+            store_sf(other_sf);
+            return *this;
+        }
 
-        // Destroy current elements
-        destroy_range(_start, _finish);
+        const std::uint32_t other_size = other_sf & kSizeMask;
+        T* cur_data = raw_data();
+        destroy_range(cur_data, cur_data + size_u32());
 
         if constexpr (AllocTraits::propagate_on_container_copy_assignment::value) {
-            // Allocator propagates: may need to reallocate with new allocator
             if (_alloc != other._alloc) {
                 free_heap();
                 _alloc = other._alloc;
-                _start = inline_ptr();
-                _edge = _start + N;
             }
         }
 
         if (other_size > capacity()) {
-            // Need more capacity
             free_heap();
             if (other_size > N) {
                 allocate_heap(other_size);
+                store_sf(pack_size_flag(other_size, true));
             } else {
-                // Switch back to inline
-                _start = inline_ptr();
-                _edge = _start + N;
+                store_sf(pack_size_flag(other_size, false));
             }
+        } else {
+            store_sf(pack_size_flag(other_size, is_heap()));
         }
 
         if (other_size > 0) {
-            copy_range(_start, other._start, other._finish);
+            const T* src = other.raw_data();
+            copy_range(raw_data(), src, src + other_size);
         }
-        _finish = _start + other_size;
 
         return *this;
     }
 
     // Move assignment
-    auto operator=(small_vectra&& other) noexcept(
-        AllocTraits::propagate_on_container_move_assignment::value ||
-        AllocTraits::is_always_equal::value) -> small_vectra& {
+    auto operator=(small_vectra&& other) noexcept(AllocTraits::propagate_on_container_move_assignment::value ||
+                                                  AllocTraits::is_always_equal::value) -> small_vectra& {
         if (this == &other) [[unlikely]] {
             return *this;
         }
 
-        // Destroy current elements
-        destroy_range(_start, _finish);
+        T* cur_data = raw_data();
+        destroy_range(cur_data, cur_data + size_u32());
 
         if constexpr (AllocTraits::propagate_on_container_move_assignment::value) {
-            // Allocator propagates: free with old allocator, take new allocator, steal resources
             free_heap();
             _alloc = std::move(other._alloc);
-            move_assign_from(other);
+            move_from_other(other);
         } else if constexpr (AllocTraits::is_always_equal::value) {
-            // Allocators are always equal: can steal heap resources
             free_heap();
-            move_assign_from(other);
+            move_from_other(other);
         } else {
-            // Allocators may differ (PMR case)
             if (_alloc == other._alloc) {
-                // Allocators are equal: can steal heap resources
                 free_heap();
-                move_assign_from(other);
+                move_from_other(other);
             } else {
-                // Allocators differ: must move elements individually
-                size_type other_size = other.size();
+                const std::uint32_t other_size = other.size_u32();
                 if (other_size > capacity()) {
                     free_heap();
                     if (other_size > N) {
                         allocate_heap(other_size);
+                        store_sf(pack_size_flag(other_size, true));
                     } else {
-                        _start = inline_ptr();
-                        _edge = _start + N;
+                        store_sf(pack_size_flag(other_size, false));
                     }
+                } else {
+                    store_sf(pack_size_flag(other_size, is_heap()));
                 }
                 if (other_size > 0) {
-                    (void)move_range_without_overlap(_start, other._start, other._finish);
-                    destroy_range(other._start, other._finish);
+                    T* src = other.raw_data();
+                    (void)move_range_without_overlap(raw_data(), src, src + other_size);
+                    destroy_range(src, src + other_size);
                 }
-                _finish = _start + other_size;
-                other._finish = other._start;
+                other.store_sf(pack_size_flag(0, other.is_heap()));
             }
         }
 
         return *this;
     }
 
-private:
-    // Helper for move assignment when we can steal resources
-    void move_assign_from(small_vectra& other) noexcept {
-        if (other.is_inline()) {
-            _start = inline_ptr();
-            _edge = _start + N;
-            size_type other_size = other.size();
-            if (other_size > 0) {
-                (void)move_range_without_overlap(_start, other._start, other._finish);
-                destroy_range(other._start, other._finish);
-            }
-            _finish = _start + other_size;
-            other._finish = other._start;
-        } else {
-            _start = other._start;
-            _finish = other._finish;
-            _edge = other._edge;
-            other._start = other.inline_ptr();
-            other._finish = other._start;
-            other._edge = other._start + N;
-        }
-    }
-
-public:
-
     ~small_vectra() {
-        destroy_range(_start, _finish);
-        free_heap();
+        if constexpr (!NeedsCleanUp<T>) {
+            if (is_heap()) [[unlikely]] {
+                destroy_and_free_heap();
+            }
+        } else {
+            if (is_heap()) [[unlikely]] {
+                destroy_and_free_heap();
+            } else {
+                const std::uint32_t sz = load_sf();
+                if (sz > 0) {
+                    destroy_range(inline_ptr(), inline_ptr() + sz);
+                }
+            }
+        }
     }
 
     // Capacity
     [[nodiscard, gnu::always_inline]] constexpr auto size() const noexcept -> size_type {
-        return static_cast<size_type>(_finish - _start);
+        return static_cast<size_type>(load_sf() & kSizeMask);
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto capacity() const noexcept -> size_type {
-        return static_cast<size_type>(_edge - _start);
+        return static_cast<size_type>(cap_u32());
     }
 
-    [[nodiscard, gnu::always_inline]] constexpr auto empty() const noexcept -> bool { return _finish == _start; }
-
-    [[nodiscard, gnu::always_inline]] constexpr auto max_size() const noexcept -> size_type {
-        return kFastVectorMaxSize / sizeof(T);
+    [[nodiscard, gnu::always_inline]] constexpr auto empty() const noexcept -> bool {
+        return (load_sf() & kSizeMask) == 0U;
     }
+
+    [[nodiscard, gnu::always_inline]] constexpr auto max_size() const noexcept -> size_type { return kMaxElements; }
 
     [[nodiscard, gnu::always_inline]] auto is_small() const noexcept -> bool { return is_inline(); }
 
     void reserve(size_type new_cap) {
         if (new_cap > capacity()) {
-            realloc_with_old_data(new_cap);
+            grow_buffer(new_cap);
         }
     }
 
     void shrink_to_fit() {
-        size_type sz = size();
-        if (sz == capacity()) {
+        const std::uint32_t sz = size_u32();
+        if (!is_heap() || sz == _storage.heap.cap) {
             return;
         }
 
-        if (sz <= N && !is_inline()) {
-            // Can move back to inline storage
-            T* old_start = _start;
-            T* old_finish = _finish;
-            size_type old_cap = capacity();
-            _start = inline_ptr();
-            _edge = _start + N;
+        if (sz <= N) {
+            T* old_data = _storage.heap.ptr;
+            const std::uint32_t old_cap = _storage.heap.cap;
             if (sz > 0) {
-                (void)move_range_without_overlap(_start, old_start, old_finish);
-                destroy_range(old_start, old_finish);
+                (void)move_range_without_overlap(inline_ptr(), old_data, old_data + sz);
+                destroy_range(old_data, old_data + sz);
             }
-            _finish = _start + sz;
-            AllocTraits::deallocate(_alloc, old_start, old_cap);
-        } else if (sz > N && sz < capacity()) {
-            // Shrink heap allocation
+            store_sf(pack_size_flag(sz, false));
+            free_heap_raw(old_data, old_cap);
+        } else {
             shrink_heap(sz);
         }
     }
@@ -568,52 +608,54 @@ public:
     // Element access
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) noexcept -> reference {
         CONTAINA_CHECK(index < size());
-        return _start[index];
+        return raw_data()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto operator[](size_type index) const noexcept -> const_reference {
         CONTAINA_CHECK(index < size());
-        return _start[index];
+        return raw_data()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) -> reference {
         if (index >= size()) [[unlikely]] {
             CONTAINA_THROW_OUT_OF_RANGE("small_vectra::at: index out of range");
         }
-        return _start[index];
+        return raw_data()[index];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto at(size_type index) const -> const_reference {
         if (index >= size()) [[unlikely]] {
             CONTAINA_THROW_OUT_OF_RANGE("small_vectra::at: index out of range");
         }
-        return _start[index];
+        return raw_data()[index];
     }
 
-    [[nodiscard, gnu::always_inline]] constexpr auto data() noexcept -> pointer { return _start; }
-    [[nodiscard, gnu::always_inline]] constexpr auto data() const noexcept -> const_pointer { return _start; }
+    [[nodiscard, gnu::always_inline]] constexpr auto data() noexcept -> pointer { return raw_data(); }
+    [[nodiscard, gnu::always_inline]] constexpr auto data() const noexcept -> const_pointer { return raw_data(); }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() noexcept -> reference {
         CONTAINA_CHECK(size() > 0);
-        return *_start;
+        return raw_data()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto front() const noexcept -> const_reference {
         CONTAINA_CHECK(size() > 0);
-        return *_start;
+        return raw_data()[0];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() noexcept -> reference {
-        CONTAINA_CHECK(size() > 0);
-        return *(_finish - 1);
+        const std::uint32_t sz = size_u32();
+        CONTAINA_CHECK(sz > 0);
+        return raw_data()[sz - 1U];
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto back() const noexcept -> const_reference {
-        CONTAINA_CHECK(size() > 0);
-        return *(_finish - 1);
+        const std::uint32_t sz = size_u32();
+        CONTAINA_CHECK(sz > 0);
+        return raw_data()[sz - 1U];
     }
 
-    // Iterator support (reuse vectra's iterator)
+    // Iterator support
     template <bool Const>
     struct IteratorT
     {
@@ -696,12 +738,12 @@ public:
     using reverse_iterator = std::reverse_iterator<iterator>;
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
-    [[nodiscard]] auto begin() noexcept -> iterator { return iterator(_start); }
-    [[nodiscard]] auto begin() const noexcept -> const_iterator { return const_iterator(_start); }
-    [[nodiscard]] auto cbegin() const noexcept -> const_iterator { return const_iterator(_start); }
-    [[nodiscard]] auto end() noexcept -> iterator { return iterator(_finish); }
-    [[nodiscard]] auto end() const noexcept -> const_iterator { return const_iterator(_finish); }
-    [[nodiscard]] auto cend() const noexcept -> const_iterator { return const_iterator(_finish); }
+    [[nodiscard]] auto begin() noexcept -> iterator { return iterator(raw_data()); }
+    [[nodiscard]] auto begin() const noexcept -> const_iterator { return const_iterator(raw_data()); }
+    [[nodiscard]] auto cbegin() const noexcept -> const_iterator { return const_iterator(raw_data()); }
+    [[nodiscard]] auto end() noexcept -> iterator { return iterator(raw_data() + size_u32()); }
+    [[nodiscard]] auto end() const noexcept -> const_iterator { return const_iterator(raw_data() + size_u32()); }
+    [[nodiscard]] auto cend() const noexcept -> const_iterator { return const_iterator(raw_data() + size_u32()); }
     [[nodiscard]] auto rbegin() noexcept -> reverse_iterator { return std::make_reverse_iterator(end()); }
     [[nodiscard]] auto rbegin() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(end()); }
     [[nodiscard]] auto crbegin() const noexcept -> const_reverse_iterator { return std::make_reverse_iterator(cend()); }
@@ -711,34 +753,40 @@ public:
 
     // SIMD-accelerated search operations
     [[nodiscard]] auto find(const_reference value) noexcept -> iterator {
+        T* d = raw_data();
+        const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
-            std::size_t idx = simd::simd_find(_start, size(), value);
-            return iterator(_start + idx);
+            std::size_t idx = simd::simd_find(d, sz, value);
+            return iterator(d + idx);
         } else {
-            for (T* p = _start; p != _finish; ++p) {
+            for (T* p = d; p != d + sz; ++p) {
                 if (*p == value) return iterator(p);
             }
-            return end();
+            return iterator(d + sz);
         }
     }
 
     [[nodiscard]] auto find(const_reference value) const noexcept -> const_iterator {
+        const T* d = raw_data();
+        const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
-            std::size_t idx = simd::simd_find(_start, size(), value);
-            return const_iterator(_start + idx);
+            std::size_t idx = simd::simd_find(d, sz, value);
+            return const_iterator(d + idx);
         } else {
-            for (const T* p = _start; p != _finish; ++p) {
+            for (const T* p = d; p != d + sz; ++p) {
                 if (*p == value) return const_iterator(p);
             }
-            return cend();
+            return const_iterator(d + sz);
         }
     }
 
     [[nodiscard]] auto contains(const_reference value) const noexcept -> bool {
+        const T* d = raw_data();
+        const std::uint32_t sz = size_u32();
         if constexpr (simd::is_simd_comparable_v<T>) {
-            return simd::simd_find(_start, size(), value) < size();
+            return simd::simd_find(d, sz, value) < sz;
         } else {
-            for (const T* p = _start; p != _finish; ++p) {
+            for (const T* p = d; p != d + sz; ++p) {
                 if (*p == value) return true;
             }
             return false;
@@ -746,166 +794,402 @@ public:
     }
 
     [[nodiscard]] auto count(const_reference value) const noexcept -> size_type {
-        size_type result = 0;
-        for (const T* p = _start; p != _finish; ++p) {
-            if (*p == value) ++result;
-        }
-        return result;
-    }
-
-    // Modifiers
-    // Optimization: match libstdc++ style - direct member access without local variables
-    // The [[gnu::noinline, gnu::cold]] on slow path helps compiler optimize hot path
-    template <Safety safety = Safety::Safe>
-    void push_back(const value_type& value) {
-        if constexpr (safety == Safety::Safe) {
-            if (this->_finish != this->_edge) [[likely]] {
-                copy_cref(this->_finish, value);
-                ++this->_finish;
-            } else {
-                realloc_and_emplace_back(compute_next_capacity(), value);
-            }
+        const T* d = raw_data();
+        const std::uint32_t sz = size_u32();
+        if constexpr (simd::is_simd_comparable_v<T>) {
+            return simd::simd_count(d, sz, value);
         } else {
-            Assert(_finish != _edge, "push_back on full container");
-            VECTRA_ASSUME(_finish < _edge);
-            copy_cref(this->_finish, value);
-            ++this->_finish;
+            size_type result = 0;
+            for (const T* p = d; p != d + sz; ++p) {
+                if (*p == value) ++result;
+            }
+            return result;
         }
     }
 
+    // RAII register-local batch writer: reserves capacity ONCE, writes via local T* in register, commits size ONCE.
+    class AppendWriter
+    {
+       public:
+        AppendWriter(small_vectra* owner, T* base) noexcept : _owner(owner), _base(base), _cur(base) {}
+        AppendWriter(const AppendWriter&) = delete;
+        auto operator=(const AppendWriter&) -> AppendWriter& = delete;
+        AppendWriter(AppendWriter&& other) noexcept
+            : _owner(std::exchange(other._owner, nullptr)), _base(other._base), _cur(other._cur) {}
+        ~AppendWriter() noexcept { commit(); }
+
+        [[gnu::always_inline]] void write_unchecked(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
+            copy_cref(_cur++, value);
+        }
+
+        // Branchless predicated store for selective filter/gather loops (requires trivially copyable T).
+        [[gnu::always_inline]] void write_if(bool cond, const T& value) noexcept
+        requires(std::is_trivially_copyable_v<T>)
+        {
+            *_cur = value;
+            _cur += static_cast<std::size_t>(cond);
+        }
+
+        [[gnu::always_inline]] void write_masked8(const T* src, std::uint8_t mask) noexcept
+        requires(sizeof(T) == 4 && std::is_trivially_copyable_v<T>)
+        {
+            _cur += simd::compress_store8(_cur, src, mask);
+        }
+
+        [[gnu::always_inline]] void write_masked8_iota(std::uint32_t base_idx, std::uint8_t mask) noexcept
+        requires(std::is_same_v<T, std::uint32_t>)
+        {
+            _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+        }
+
+        [[gnu::always_inline]] void write_masked4(const T* src, std::uint8_t mask) noexcept
+        requires(sizeof(T) == 8 && std::is_trivially_copyable_v<T>)
+        {
+            _cur += simd::compress_store4(_cur, src, mask);
+        }
+
+        [[gnu::always_inline]] void write_unchecked(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
+            copy_value(_cur++, std::move(value));
+        }
+
+        template <typename... Args>
+        [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept(
+          std::is_nothrow_constructible_v<T, Args...>) -> reference {
+            T* slot = _cur++;
+            new (slot) T(std::forward<Args>(args)...);
+            return *slot;
+        }
+
+        [[nodiscard, gnu::always_inline]] auto written() const noexcept -> size_type {
+            return static_cast<size_type>(_cur - _base);
+        }
+
+        [[gnu::always_inline]] void commit() noexcept {
+            if (_owner != nullptr) {
+                const auto count = static_cast<std::uint32_t>(_cur - _base);
+                _owner->store_sf(_owner->load_sf() + count);
+                _owner = nullptr;
+            }
+        }
+
+       private:
+        small_vectra* _owner;
+        T* _base;
+        T* _cur;
+    };
+
+    [[nodiscard, gnu::always_inline]] auto begin_append(size_type max_additional) -> AppendWriter {
+        const size_type old_size = size();
+        const size_type needed = safe::checked_add_or_trap(old_size, max_additional);
+        check_max_size(needed);
+        if (needed > capacity()) [[unlikely]] {
+            grow_buffer(compute_next_capacity(needed));
+        }
+        return AppendWriter(this, raw_data() + old_size);
+    }
+
+    // Reserve max_additional plus 32B SIMD store slack for write_masked8/write_masked4
+    [[nodiscard, gnu::always_inline]] auto begin_append_simd(size_type max_additional) -> AppendWriter
+    requires(std::is_trivially_copyable_v<T>)
+    {
+        constexpr size_type kSimdSlack = (32U + sizeof(T) - 1U) / sizeof(T);
+        const size_type old_size = size();
+        const size_type needed =
+          safe::checked_add_or_trap(safe::checked_add_or_trap(old_size, max_additional), kSimdSlack);
+        check_max_size(needed);
+        if (needed > capacity()) [[unlikely]] {
+            grow_buffer(compute_next_capacity(needed));
+        }
+        return AppendWriter(this, raw_data() + old_size);
+    }
+
+    // Non-allocating inline push (returns false if inline buffer is full or already on heap)
+    [[nodiscard, gnu::always_inline]] auto try_push_back_inline(const value_type& value) noexcept(
+      std::is_nothrow_copy_constructible_v<T>) -> bool {
+        const std::uint32_t sf = load_sf();
+        if (sf < static_cast<std::uint32_t>(N)) [[likely]] {
+            copy_cref(inline_ptr() + sf, value);
+            store_sf(sf + kSizeStep);
+            return true;
+        }
+        return false;
+    }
+
+    // Hot-path unchecked modifiers (caller guarantees capacity() > size())
+    [[gnu::always_inline]] auto unchecked_push_back(const value_type& value) noexcept(
+      std::is_nothrow_copy_constructible_v<T>) -> reference {
+        const std::uint32_t sf = load_sf();
+        const std::uint32_t sz = sf & kSizeMask;
+        CONTAINA_CHECK(sz < cap_u32());
+        T* slot = (static_cast<std::int32_t>(sf) < 0 ? _storage.heap.ptr : inline_ptr()) + sz;
+        copy_cref(slot, value);
+        store_sf(sf + kSizeStep);
+        return *slot;
+    }
+
+    [[gnu::always_inline]] auto unchecked_push_back(value_type&& value) noexcept(
+      std::is_nothrow_move_constructible_v<T>) -> reference {
+        const std::uint32_t sf = load_sf();
+        const std::uint32_t sz = sf & kSizeMask;
+        CONTAINA_CHECK(sz < cap_u32());
+        T* slot = (static_cast<std::int32_t>(sf) < 0 ? _storage.heap.ptr : inline_ptr()) + sz;
+        copy_value(slot, std::move(value));
+        store_sf(sf + kSizeStep);
+        return *slot;
+    }
+
+    template <typename... Args>
+    [[gnu::always_inline]] auto unchecked_emplace_back(Args&&... args) noexcept(
+      std::is_nothrow_constructible_v<T, Args...>) -> reference {
+        const std::uint32_t sf = load_sf();
+        const std::uint32_t sz = sf & kSizeMask;
+        CONTAINA_CHECK(sz < cap_u32());
+        T* slot = (static_cast<std::int32_t>(sf) < 0 ? _storage.heap.ptr : inline_ptr()) + sz;
+        new (slot) T(std::forward<Args>(args)...);
+        store_sf(sf + kSizeStep);
+        return *slot;
+    }
+
+   private:
+    using slow_copy_param_t =
+      std::conditional_t<std::is_trivially_copyable_v<T> && sizeof(T) <= 16, value_type, const value_type&>;
+
+    [[gnu::noinline]] void push_back_heap_or_grow(std::uint32_t sf, slow_copy_param_t value) {
+        const std::uint32_t sz = sf & kSizeMask;
+        if (static_cast<std::int32_t>(sf) < 0 && sz != _storage.heap.cap) [[likely]] {
+            copy_cref(_storage.heap.ptr + sz, value);
+            store_sf(sf + kSizeStep);
+            return;
+        }
+        realloc_and_emplace_back(compute_next_capacity(static_cast<size_type>(sz) + 1U), value);
+    }
+
+    [[gnu::noinline]] void push_back_move_heap_or_grow(std::uint32_t sf, value_type&& value) {
+        const std::uint32_t sz = sf & kSizeMask;
+        if (static_cast<std::int32_t>(sf) < 0 && sz != _storage.heap.cap) [[likely]] {
+            copy_value(_storage.heap.ptr + sz, std::move(value));
+            store_sf(sf + kSizeStep);
+            return;
+        }
+        realloc_and_emplace_back(compute_next_capacity(static_cast<size_type>(sz) + 1U), std::move(value));
+    }
+
+    template <typename... Args>
+    [[gnu::noinline]] auto emplace_back_heap_or_grow(std::uint32_t sf, Args&&... args) -> reference {
+        const std::uint32_t sz = sf & kSizeMask;
+        if (static_cast<std::int32_t>(sf) < 0 && sz != _storage.heap.cap) [[likely]] {
+            T* slot = _storage.heap.ptr + sz;
+            new (slot) T(std::forward<Args>(args)...);
+            store_sf(sf + kSizeStep);
+            return *slot;
+        }
+        realloc_and_emplace_back(compute_next_capacity(static_cast<size_type>(sz) + 1U), std::forward<Args>(args)...);
+        return _storage.heap.ptr[sz];
+    }
+
+   public:
+    // Modifiers — single unsigned compare `(sf < N)` checks BOTH inline mode AND capacity!
     template <Safety safety = Safety::Safe>
-    void push_back(value_type&& value) {
+    [[gnu::always_inline]] void push_back(const value_type& value) {
         if constexpr (safety == Safety::Safe) {
-            if (this->_finish != this->_edge) [[likely]] {
-                copy_value(this->_finish, std::move(value));
-                ++this->_finish;
+            const std::uint32_t sf = load_sf();
+            if (sf < static_cast<std::uint32_t>(N)) [[likely]] {
+                copy_cref(inline_ptr() + sf, value);
+                store_sf(sf + kSizeStep);
             } else {
-                realloc_and_emplace_back(compute_next_capacity(), std::move(value));
+                push_back_heap_or_grow(sf, value);
             }
         } else {
-            Assert(_finish != _edge, "push_back on full container");
-            VECTRA_ASSUME(_finish < _edge);
-            copy_value(this->_finish, std::move(value));
-            ++this->_finish;
+            (void)unchecked_push_back(value);
+        }
+    }
+
+    template <Safety safety = Safety::Safe>
+    [[gnu::always_inline]] void push_back(value_type&& value) {
+        if constexpr (safety == Safety::Safe) {
+            const std::uint32_t sf = load_sf();
+            if (sf < static_cast<std::uint32_t>(N)) [[likely]] {
+                copy_value(inline_ptr() + sf, std::move(value));
+                store_sf(sf + kSizeStep);
+            } else if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) <= 16) {
+                push_back_heap_or_grow(sf, value);
+            } else {
+                push_back_move_heap_or_grow(sf, std::move(value));
+            }
+        } else {
+            (void)unchecked_push_back(std::move(value));
         }
     }
 
     template <Safety safety = Safety::Safe, typename... Args>
-    auto emplace_back(Args&&... args) -> reference {
+    [[gnu::always_inline]] auto emplace_back(Args&&... args) -> reference {
         if constexpr (safety == Safety::Safe) {
-            if (this->_finish != this->_edge) [[likely]] {
-                new (this->_finish) T(std::forward<Args>(args)...);
-                ++this->_finish;
-                return *(this->_finish - 1);
-            } else {
-                realloc_and_emplace_back(compute_next_capacity(), std::forward<Args>(args)...);
-                return *(this->_finish - 1);
+            const std::uint32_t sf = load_sf();
+            if (sf < static_cast<std::uint32_t>(N)) [[likely]] {
+                T* slot = inline_ptr() + sf;
+                new (slot) T(std::forward<Args>(args)...);
+                store_sf(sf + kSizeStep);
+                return *slot;
             }
+            return emplace_back_heap_or_grow(sf, std::forward<Args>(args)...);
         } else {
-            Assert(_finish != _edge, "emplace_back on full container");
-            VECTRA_ASSUME(_finish < _edge);
+            return unchecked_emplace_back(std::forward<Args>(args)...);
         }
-        new (_finish) T(std::forward<Args>(args)...);
-        ++_finish;
-        return *(_finish - 1);
+    }
+
+    // Batch append for trivially copyable types
+    void append(const T* src, size_type count)
+    requires(std::is_trivially_copyable_v<T>)
+    {
+        if (count == 0) return;
+        const size_type old_size = size();
+        const size_type new_size = safe::checked_add_or_trap(old_size, count);
+        check_max_size(new_size);
+        if (new_size > capacity()) {
+            grow_buffer(compute_next_capacity(new_size));
+        }
+        std::memcpy(raw_data() + old_size, src, count * sizeof(T));
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(new_size), is_heap()));
     }
 
     void pop_back() noexcept {
-        CONTAINA_CHECK(size() > 0);
-        --_finish;
-        destroy_ptr(_finish);
+        const std::uint32_t sz = size_u32();
+        CONTAINA_CHECK(sz > 0);
+        store_sf(load_sf() - kSizeStep);
+        destroy_ptr(raw_data() + (sz - 1U));
     }
 
     void clear() noexcept {
-        destroy_range(_start, _finish);
-        _finish = _start;
+        const std::uint32_t sz = size_u32();
+        if constexpr (NeedsCleanUp<T>) {
+            if (sz > 0) {
+                T* d = raw_data();
+                destroy_range(d, d + sz);
+            }
+        }
+        store_sf(load_sf() & kHeapFlag);
+    }
+
+    // Uninitialized resize/append for trivially default-constructible & destructible types
+    void resize_uninitialized(size_type count)
+    requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    {
+        check_max_size(count);
+        if (count > capacity()) {
+            grow_buffer(count);
+        }
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
+    }
+
+    [[nodiscard]] auto append_uninitialized(size_type count) -> pointer
+    requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>)
+    {
+        const size_type old_size = size();
+        const size_type new_size = safe::checked_add_or_trap(old_size, count);
+        check_max_size(new_size);
+        if (new_size > capacity()) {
+            grow_buffer(compute_next_capacity(new_size));
+        }
+        T* dst = raw_data() + old_size;
+        store_sf(pack_size_flag(static_cast<std::uint32_t>(new_size), is_heap()));
+        return dst;
     }
 
     void resize(size_type count) {
-        if (count > size()) {
+        const std::uint32_t old_size = size_u32();
+        if (count > old_size) {
+            check_max_size(count);
             if (count > capacity()) {
-                realloc_with_old_data(count);
+                grow_buffer(count);
             }
-            T* old_finish = _finish;
-            _finish = _start + count;
-            construct_range(old_finish, _finish);
-        } else if (count < size()) {
-            T* new_finish = _start + count;
-            destroy_range(new_finish, _finish);
-            _finish = new_finish;
+            T* d = raw_data();
+            construct_range(d + old_size, d + count);
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
+        } else if (count < old_size) {
+            T* d = raw_data();
+            destroy_range(d + count, d + old_size);
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
     }
 
     void resize(size_type count, const value_type& value) {
-        if (count > size()) {
+        const std::uint32_t old_size = size_u32();
+        if (count > old_size) {
+            check_max_size(count);
             if (count > capacity()) {
-                // Relocation can move from or destroy the element supplying value.
-                // Snapshot aliases only on growth, leaving the other paths unchanged.
+                const T* d = raw_data();
                 const auto* source = std::addressof(value);
                 const std::less<const value_type*> less;
-                if (!less(source, _start) && less(source, _finish)) {
+                if (!less(source, d) && less(source, d + old_size)) {
                     value_type snapshot(value);
                     resize(count, snapshot);
                     return;
                 }
-                realloc_with_old_data(count);
+                grow_buffer(count);
             }
-            T* old_finish = _finish;
-            _finish = _start + count;
-            construct_range_with_cref(old_finish, _finish, value);
-        } else if (count < size()) {
-            T* new_finish = _start + count;
-            destroy_range(new_finish, _finish);
-            _finish = new_finish;
+            T* d = raw_data();
+            construct_range_with_cref(d + old_size, d + count, value);
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
+        } else if (count < old_size) {
+            T* d = raw_data();
+            destroy_range(d + count, d + old_size);
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
     }
 
     void assign(size_type count, const value_type& value) {
-        // Destruction invalidates aliased values even when capacity is sufficient.
-        if (count > 0) {
+        check_max_size(count);
+        const std::uint32_t old_size = size_u32();
+        T* d = raw_data();
+        if (count > 0 && old_size > 0) {
             const auto* source = std::addressof(value);
             const std::less<const value_type*> less;
-            if (!less(source, _start) && less(source, _finish)) {
+            if (!less(source, d) && less(source, d + old_size)) {
                 value_type snapshot(value);
                 assign(count, snapshot);
                 return;
             }
         }
-        destroy_range(_start, _finish);
+        destroy_range(d, d + old_size);
         if (count > capacity()) {
             free_heap();
             if (count > N) {
                 allocate_heap(count);
+                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), true));
             } else {
-                _start = inline_ptr();
-                _edge = _start + N;
+                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), false));
             }
+        } else {
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
-        _finish = _start + count;
         if (count > 0) {
-            construct_range_with_cref(_start, _finish, value);
+            T* dst = raw_data();
+            construct_range_with_cref(dst, dst + count, value);
         }
     }
 
     template <std::forward_iterator InputIt>
     void assign(InputIt first, InputIt last) {
         auto dist = std::distance(first, last);
-        Assert(dist >= 0, "invalid iterator range");
+        CONTAINA_CHECK(dist >= 0);
         size_type count = static_cast<size_type>(dist);
+        check_max_size(count);
 
-        destroy_range(_start, _finish);
+        T* d = raw_data();
+        destroy_range(d, d + size_u32());
         if (count > capacity()) {
             free_heap();
             if (count > N) {
                 allocate_heap(count);
+                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), true));
             } else {
-                _start = inline_ptr();
-                _edge = _start + N;
+                store_sf(pack_size_flag(static_cast<std::uint32_t>(count), false));
             }
+        } else {
+            store_sf(pack_size_flag(static_cast<std::uint32_t>(count), is_heap()));
         }
-        _finish = _start + count;
         if (count > 0) {
-            copy_from_iterator(_start, first, last);
+            copy_from_iterator(raw_data(), first, last);
         }
     }
 
@@ -914,21 +1198,26 @@ public:
     // Erase operations
     auto erase(const_iterator pos) -> iterator {
         CONTAINA_CHECK(pos >= cbegin() && pos < cend());
+        T* d = raw_data();
+        T* end_ptr = d + size_u32();
         T* pos_ptr = const_cast<T*>(pos.operator->());
         destroy_ptr(pos_ptr);
-        move_range_forward(pos_ptr, pos_ptr + 1, _finish);
-        --_finish;
+        move_range_forward(pos_ptr, pos_ptr + 1, end_ptr);
+        store_sf(load_sf() - kSizeStep);
         return iterator(pos_ptr);
     }
 
     auto erase(const_iterator first, const_iterator last) -> iterator {
         CONTAINA_CHECK(first >= cbegin() && last <= cend() && last >= first);
+        T* d = raw_data();
+        T* end_ptr = d + size_u32();
         T* first_ptr = const_cast<T*>(first.operator->());
         T* last_ptr = const_cast<T*>(last.operator->());
         if (first_ptr != last_ptr) {
+            const auto erased = static_cast<std::uint32_t>(last_ptr - first_ptr);
             destroy_range(first_ptr, last_ptr);
-            move_range_forward(first_ptr, last_ptr, _finish);
-            _finish -= (last_ptr - first_ptr);
+            move_range_forward(first_ptr, last_ptr, end_ptr);
+            store_sf(load_sf() - erased);
         }
         return iterator(first_ptr);
     }
@@ -936,131 +1225,127 @@ public:
     // Insert operations
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, const value_type& value) -> iterator {
-        // Preserve self-references before either relocation or shifting elements.
+        T* d = raw_data();
+        const std::uint32_t sz = size_u32();
         const auto* source = std::addressof(value);
         const std::less<const value_type*> less;
-        if (!less(source, _start) && less(source, _finish)) {
+        if (sz > 0 && !less(source, d) && less(source, d + sz)) {
             value_type snapshot(value);
             return insert<safety>(pos, snapshot);
         }
-        T* pos_ptr = const_cast<T*>(pos.operator->());
+        difference_type pos_index = pos.operator->() - d;
         if constexpr (safety == Safety::Safe) {
-            if (_finish == _edge) [[unlikely]] {
-                difference_type pos_index = pos_ptr - _start;
-                reserve(compute_next_capacity());
-                pos_ptr = _start + pos_index;
+            if (sz == cap_u32()) [[unlikely]] {
+                grow_buffer(compute_next_capacity(static_cast<size_type>(sz) + 1U));
+                d = raw_data();
             }
         }
-        Assert(_finish != _edge, "insert on full container");
+        CONTAINA_CHECK(sz < cap_u32());
 
-        if (pos_ptr == _finish) {
-            copy_cref(_finish++, value);
+        T* pos_ptr = d + pos_index;
+        T* end_ptr = d + sz;
+        if (pos_ptr == end_ptr) {
+            copy_cref(end_ptr, value);
+            store_sf(load_sf() + kSizeStep);
             return iterator(pos_ptr);
         }
 
-        // Move elements backward
-        if (pos_ptr < _finish - 1) {
-            move_backward(pos_ptr + 1, pos_ptr, _finish);
+        if (pos_ptr < end_ptr - 1) {
+            move_backward(pos_ptr + 1, pos_ptr, end_ptr);
         } else {
-            move_range_forward(pos_ptr + 1, pos_ptr, _finish);
+            move_range_forward(pos_ptr + 1, pos_ptr, end_ptr);
         }
         copy_cref(pos_ptr, value);
-        ++_finish;
+        store_sf(load_sf() + kSizeStep);
         return iterator(pos_ptr);
     }
 
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, value_type&& value) -> iterator {
-        // Preserve self-references before either relocation or shifting elements.
+        T* d = raw_data();
+        const std::uint32_t sz = size_u32();
         const auto* source = std::addressof(value);
         const std::less<const value_type*> less;
-        if (!less(source, _start) && less(source, _finish)) {
+        if (sz > 0 && !less(source, d) && less(source, d + sz)) {
             value_type snapshot(std::move(value));
             return insert<safety>(pos, std::move(snapshot));
         }
-        T* pos_ptr = const_cast<T*>(pos.operator->());
+        difference_type pos_index = pos.operator->() - d;
         if constexpr (safety == Safety::Safe) {
-            if (_finish == _edge) [[unlikely]] {
-                difference_type pos_index = pos_ptr - _start;
-                reserve(compute_next_capacity());
-                pos_ptr = _start + pos_index;
+            if (sz == cap_u32()) [[unlikely]] {
+                grow_buffer(compute_next_capacity(static_cast<size_type>(sz) + 1U));
+                d = raw_data();
             }
         }
-        Assert(_finish != _edge, "insert on full container");
+        CONTAINA_CHECK(sz < cap_u32());
 
-        if (pos_ptr == _finish) {
-            copy_value(_finish++, std::move(value));
+        T* pos_ptr = d + pos_index;
+        T* end_ptr = d + sz;
+        if (pos_ptr == end_ptr) {
+            copy_value(end_ptr, std::move(value));
+            store_sf(load_sf() + kSizeStep);
             return iterator(pos_ptr);
         }
 
-        if (pos_ptr < _finish - 1) {
-            move_backward(pos_ptr + 1, pos_ptr, _finish);
+        if (pos_ptr < end_ptr - 1) {
+            move_backward(pos_ptr + 1, pos_ptr, end_ptr);
         } else {
-            move_range_forward(pos_ptr + 1, pos_ptr, _finish);
+            move_range_forward(pos_ptr + 1, pos_ptr, end_ptr);
         }
         copy_value(pos_ptr, std::move(value));
-        ++_finish;
+        store_sf(load_sf() + kSizeStep);
         return iterator(pos_ptr);
     }
 
     void swap(small_vectra& other) noexcept {
+        if (this == &other) [[unlikely]] {
+            return;
+        }
         if (is_inline() && other.is_inline()) {
-            // Both inline: swap elements
-            size_type this_size = size();
-            size_type other_size = other.size();
-            size_type min_size = std::min(this_size, other_size);
+            const std::uint32_t this_size = size_u32();
+            const std::uint32_t other_size = other.size_u32();
+            const std::uint32_t min_size = std::min(this_size, other_size);
+            T* a = inline_ptr();
+            T* b = other.inline_ptr();
 
-            // Swap common elements
-            for (size_type i = 0; i < min_size; ++i) {
-                std::swap(_start[i], other._start[i]);
+            for (std::uint32_t i = 0; i < min_size; ++i) {
+                std::swap(a[i], b[i]);
             }
-
-            // Move extra elements
             if (this_size > other_size) {
-                (void)move_range_without_overlap(other._start + min_size, _start + min_size, _finish);
-                destroy_range(_start + min_size, _finish);
+                (void)move_range_without_overlap(b + min_size, a + min_size, a + this_size);
+                destroy_range(a + min_size, a + this_size);
             } else if (other_size > this_size) {
-                (void)move_range_without_overlap(_start + min_size, other._start + min_size, other._finish);
-                destroy_range(other._start + min_size, other._finish);
+                (void)move_range_without_overlap(a + min_size, b + min_size, b + other_size);
+                destroy_range(b + min_size, b + other_size);
             }
-
-            _finish = _start + other_size;
-            other._finish = other._start + this_size;
-        } else if (!is_inline() && !other.is_inline()) {
-            // Both heap: swap pointers
-            std::swap(_start, other._start);
-            std::swap(_finish, other._finish);
-            std::swap(_edge, other._edge);
+            std::swap(_size_and_flag_raw, other._size_and_flag_raw);
+        } else if (is_heap() && other.is_heap()) {
+            std::swap(_storage.heap, other._storage.heap);
+            std::swap(_size_and_flag_raw, other._size_and_flag_raw);
         } else {
-            // One inline, one heap: move the inline one to temp, then swap
             small_vectra temp(std::move(*this));
             *this = std::move(other);
             other = std::move(temp);
+            return;
         }
 
-        // Swap allocators if propagate_on_container_swap is true
         if constexpr (AllocTraits::propagate_on_container_swap::value) {
             std::swap(_alloc, other._alloc);
         }
     }
 
-    // Get allocator
     [[nodiscard]] allocator_type get_allocator() const noexcept { return _alloc; }
 
    private:
-    // Helper for backward move (handles overlap correctly)
     void move_backward(T* dst, T* src, T* src_end) {
-        Assert(dst != nullptr && src != nullptr, "null pointers");
-        Assert(src < src_end, "invalid range");
+        CONTAINA_CHECK(dst != nullptr && src != nullptr && src < src_end);
 
-        size_type count = src_end - src;
+        size_type count = static_cast<size_type>(src_end - src);
         T* dst_end = dst + count - 1;
         T* src_ptr = src_end - 1;
 
         if constexpr (IsRelocatable<T>) {
-            for (size_type i = 0; i < count; ++i) {
-                *(dst_end--) = *(src_ptr--);
-            }
+            std::memmove(dst, src, count * sizeof(T));
         } else if constexpr (std::is_move_constructible_v<T>) {
             static_assert(std::is_nothrow_move_constructible_v<T>);
             while (src_ptr >= src) {
@@ -1083,11 +1368,10 @@ public:
 };
 
 // Comparison operators
-template <typename T, std::size_t N>
-auto operator==(const small_vectra<T, N>& lhs, const small_vectra<T, N>& rhs) -> bool {
+template <typename T, std::size_t N, typename Alloc>
+auto operator==(const small_vectra<T, N, Alloc>& lhs, const small_vectra<T, N, Alloc>& rhs) -> bool {
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
-    // Use memcmp only for types with unique object representations (no padding)
     if constexpr (std::has_unique_object_representations_v<T>) {
         return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
     } else {
@@ -1098,8 +1382,8 @@ auto operator==(const small_vectra<T, N>& lhs, const small_vectra<T, N>& rhs) ->
     }
 }
 
-template <typename T, std::size_t N>
-auto operator<=>(const small_vectra<T, N>& lhs, const small_vectra<T, N>& rhs) -> std::strong_ordering {
+template <typename T, std::size_t N, typename Alloc>
+auto operator<=>(const small_vectra<T, N, Alloc>& lhs, const small_vectra<T, N, Alloc>& rhs) -> std::strong_ordering {
     for (std::size_t i = 0; i < std::min(lhs.size(), rhs.size()); ++i) {
         if (lhs[i] < rhs[i]) return std::strong_ordering::less;
         if (lhs[i] > rhs[i]) return std::strong_ordering::greater;
@@ -1123,21 +1407,22 @@ using small_vectra = container::small_vectra<T, N, std::pmr::polymorphic_allocat
 
 namespace std {
 
-template <typename T, std::size_t N>
-constexpr void swap(stdb::container::small_vectra<T, N>& lhs, stdb::container::small_vectra<T, N>& rhs) noexcept {
+template <typename T, std::size_t N, typename Alloc>
+constexpr void swap(stdb::container::small_vectra<T, N, Alloc>& lhs,
+                    stdb::container::small_vectra<T, N, Alloc>& rhs) noexcept {
     lhs.swap(rhs);
 }
 
-template <typename T, std::size_t N, typename U>
-constexpr auto erase(stdb::container::small_vectra<T, N>& vec, const U& value) -> std::size_t {
+template <typename T, std::size_t N, typename Alloc, typename U>
+constexpr auto erase(stdb::container::small_vectra<T, N, Alloc>& vec, const U& value) -> std::size_t {
     auto it = std::remove(vec.begin(), vec.end(), value);
     auto count = vec.end() - it;
     vec.erase(it, vec.end());
     return count;
 }
 
-template <typename T, std::size_t N, typename Pred>
-constexpr auto erase_if(stdb::container::small_vectra<T, N>& vec, Pred pred) -> std::size_t {
+template <typename T, std::size_t N, typename Alloc, typename Pred>
+constexpr auto erase_if(stdb::container::small_vectra<T, N, Alloc>& vec, Pred pred) -> std::size_t {
     auto it = std::remove_if(vec.begin(), vec.end(), pred);
     auto count = vec.end() - it;
     vec.erase(it, vec.end());
