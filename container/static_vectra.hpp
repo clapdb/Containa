@@ -841,27 +841,28 @@ class static_vectra
 
     template <Safety safety = Safety::Safe>
     auto insert(const_iterator pos, size_type count, const value_type& value) -> iterator {
-        if (count > 0) {
-            const auto* source = std::addressof(value);
-            const std::less<const value_type*> less;
-            if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
-                value_type snapshot(value);
-                return insert<safety>(pos, count, snapshot);
-            }
-        }
-        const size_type new_size = safe::checked_add_or_trap(load_size(), count);
+        CONTAINA_CHECK(pos >= cbegin() && pos <= cend());
+        size_type new_size = 0;
+        const bool overflow = !safe::checked_add_size(load_size(), count, &new_size);
         if constexpr (safety == Safety::Safe) {
-            throw_if_insufficient(new_size);
+            if (overflow || new_size > N) [[unlikely]] {
+                CONTAINA_THROW_LENGTH_ERROR("static_vectra capacity exceeded");
+            }
         } else {
-            CONTAINA_CHECK(new_size <= N);
+            CONTAINA_CHECK(!overflow && new_size <= N);
         }
 
         T* pos_ptr = const_cast<T*>(pos.operator->());
-        T* end_ptr = data_ptr() + load_size();
-
         if (count == 0) {
             return iterator(pos_ptr);
         }
+        const auto* source = std::addressof(value);
+        const std::less<const value_type*> less;
+        if (!less(source, data_ptr()) && less(source, data_ptr() + load_size())) {
+            value_type snapshot(value);
+            return insert<safety>(pos, count, snapshot);
+        }
+        T* end_ptr = data_ptr() + load_size();
 
         if (pos_ptr + count >= end_ptr) {
             move_range_forward(pos_ptr + count, pos_ptr, end_ptr);
@@ -936,7 +937,7 @@ auto operator==(const static_vectra<T, N>& lhs, const static_vectra<T, N>& rhs) 
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
     if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
-        return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
+        return std::memcmp(lhs.data(), rhs.data(), safe::checked_byte_size<T>(lhs.size())) == 0;
     } else {
         return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }
@@ -960,7 +961,7 @@ auto operator==(const static_vectra<T, N1>& lhs, const static_vectra<T, N2>& rhs
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
     if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
-        return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
+        return std::memcmp(lhs.data(), rhs.data(), safe::checked_byte_size<T>(lhs.size())) == 0;
     } else {
         return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }

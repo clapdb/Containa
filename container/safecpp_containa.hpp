@@ -106,6 +106,14 @@ namespace stdb::container::safe {
     return out;
 }
 
+[[nodiscard, gnu::always_inline]] inline std::size_t checked_sub_or_trap(std::size_t a, std::size_t b) noexcept {
+    std::size_t out = 0;
+    if (!checked_sub_size(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
 [[nodiscard, gnu::always_inline]] inline std::size_t checked_mul_or_trap(std::size_t a, std::size_t b) noexcept {
     std::size_t out = 0;
     if (!checked_mul_size(a, b, &out)) [[unlikely]] {

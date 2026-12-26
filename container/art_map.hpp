@@ -104,7 +104,7 @@ struct art_key_encoder<Key, std::enable_if_t<std::is_floating_point_v<Key> && si
     static constexpr bool fixed = true;
     static constexpr std::size_t bound = sizeof(Key);
     static art_key_view encode(const Key& k, uint8_t* scratch) {
-        U bits;
+        U bits = 0;
         std::memcpy(&bits, &k, sizeof(Key));
         // IEEE -0.0 and +0.0 compare equal but have distinct bit patterns; collapse -0.0
         // to the +0.0 representation so both encode to the same key and the map treats
@@ -1048,7 +1048,7 @@ class art_map
             return r;
         }
         if (in->nchild == 1 && in->end_leaf == nullptr) {
-            uint8_t cb;
+            uint8_t cb = 0;
             node* child = single_child(in, &cb);
             if (is_leaf(child)) {
                 free_shell_dispatch(in);

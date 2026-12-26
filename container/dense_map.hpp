@@ -109,13 +109,13 @@ DENSE_MAP_ALWAYS_INLINE constexpr uint64_t wymum(uint64_t a, uint64_t b) {
 }
 
 DENSE_MAP_ALWAYS_INLINE uint64_t wyr8(const uint8_t* p) {
-    uint64_t v;
+    uint64_t v = 0;
     std::memcpy(&v, p, 8);
     return v;
 }
 
 DENSE_MAP_ALWAYS_INLINE uint64_t wyr4(const uint8_t* p) {
-    uint32_t v;
+    uint32_t v = 0;
     std::memcpy(&v, p, 4);
     return v;
 }
@@ -870,7 +870,7 @@ public:
                 }
             } else if constexpr (kUseFlat) {
                 // Copy buckets
-                std::memcpy(buckets_, other.buckets_, other.capacity_ * sizeof(detail::Bucket));
+                std::memcpy(buckets_, other.buckets_, safe::checked_byte_size<detail::Bucket>(other.capacity_));
                 // Ensure values_ has enough capacity (initialize() may have allocated less)
                 if (values_capacity_ < other.size_) {
                     SlotAlloc slot_alloc(alloc_);
@@ -884,8 +884,8 @@ public:
                 }
             } else {
                 // Copy ctrl and value_indices
-                std::memcpy(ctrl_, other.ctrl_, other.capacity_ + kGroupWidth + 1);
-                std::memcpy(value_indices_, other.value_indices_, other.capacity_ * sizeof(uint32_t));
+                std::memcpy(ctrl_, other.ctrl_, safe::checked_add_or_trap(safe::checked_add_or_trap(other.capacity_, kGroupWidth), 1));
+                std::memcpy(value_indices_, other.value_indices_, safe::checked_byte_size<uint32_t>(other.capacity_));
                 // Ensure values_ has enough capacity (initialize() may have allocated less)
                 if (values_capacity_ < other.size_) {
                     SlotAlloc slot_alloc(alloc_);
@@ -919,7 +919,7 @@ public:
                     }
                 }
             } else if constexpr (kUseFlat) {
-                std::memcpy(buckets_, other.buckets_, other.capacity_ * sizeof(detail::Bucket));
+                std::memcpy(buckets_, other.buckets_, safe::checked_byte_size<detail::Bucket>(other.capacity_));
                 // Ensure values_ has enough capacity (initialize() may have allocated less)
                 if (values_capacity_ < other.size_) {
                     SlotAlloc slot_alloc(alloc_);
@@ -931,8 +931,8 @@ public:
                     AllocTraits::construct(alloc_, values_ + i, other.values_[i]);
                 }
             } else {
-                std::memcpy(ctrl_, other.ctrl_, other.capacity_ + kGroupWidth + 1);
-                std::memcpy(value_indices_, other.value_indices_, other.capacity_ * sizeof(uint32_t));
+                std::memcpy(ctrl_, other.ctrl_, safe::checked_add_or_trap(safe::checked_add_or_trap(other.capacity_, kGroupWidth), 1));
+                std::memcpy(value_indices_, other.value_indices_, safe::checked_byte_size<uint32_t>(other.capacity_));
                 // Ensure values_ has enough capacity (initialize() may have allocated less)
                 if (values_capacity_ < other.size_) {
                     SlotAlloc slot_alloc(alloc_);
@@ -1052,7 +1052,7 @@ public:
                             }
                         }
                     } else if constexpr (kUseFlat) {
-                        std::memcpy(buckets_, other.buckets_, other.capacity_ * sizeof(detail::Bucket));
+                        std::memcpy(buckets_, other.buckets_, safe::checked_byte_size<detail::Bucket>(other.capacity_));
                         // Ensure values array is large enough
                         if (other.size_ > values_capacity_) {
                             SlotAlloc slot_alloc(alloc_);
@@ -1064,8 +1064,8 @@ public:
                             AllocTraits::construct(alloc_, values_ + i, other.values_[i]);
                         }
                     } else {
-                        std::memcpy(ctrl_, other.ctrl_, other.capacity_ + kGroupWidth + 1);
-                        std::memcpy(value_indices_, other.value_indices_, other.capacity_ * sizeof(uint32_t));
+                        std::memcpy(ctrl_, other.ctrl_, safe::checked_add_or_trap(safe::checked_add_or_trap(other.capacity_, kGroupWidth), 1));
+                        std::memcpy(value_indices_, other.value_indices_, safe::checked_byte_size<uint32_t>(other.capacity_));
                         // Ensure values array is large enough
                         if (other.size_ > values_capacity_) {
                             SlotAlloc slot_alloc(alloc_);
@@ -1318,13 +1318,13 @@ public:
             for (size_t i = 0; i < size_; ++i) {
                 AllocTraits::destroy(alloc_, values_ + i);
             }
-            std::memset(buckets_, 0, capacity_ * sizeof(detail::Bucket));
+            std::memset(buckets_, 0, safe::checked_byte_size<detail::Bucket>(capacity_));
         } else {
             // Indirect storage: destroy values and reset control bytes
             for (size_t i = 0; i < size_; ++i) {
                 AllocTraits::destroy(alloc_, values_ + i);
             }
-            std::memset(ctrl_, static_cast<int>(detail::kEmpty), capacity_ + kGroupWidth);
+            std::memset(ctrl_, static_cast<int>(detail::kEmpty), safe::checked_add_or_trap(capacity_, kGroupWidth));
         }
         size_ = 0;
         reset_growth();
@@ -1854,8 +1854,10 @@ private:
             // Indirect storage (Swiss Table + Contiguous Values):
             // Allocate control bytes + sentinel group
             CtrlAlloc ctrl_alloc(alloc_);
+            const size_t ctrl_len = safe::checked_add_or_trap(
+                safe::checked_add_or_trap(cap, kGroupWidth), 1);
             ctrl_ = std::allocator_traits<CtrlAlloc>::allocate(
-                ctrl_alloc, cap + kGroupWidth + 1);
+                ctrl_alloc, ctrl_len);
             std::memset(ctrl_, static_cast<int>(detail::kEmpty), cap + kGroupWidth);
             ctrl_[cap + kGroupWidth] = detail::kSentinel;
 
@@ -1863,7 +1865,7 @@ private:
             IndexAlloc index_alloc(alloc_);
             value_indices_ = std::allocator_traits<IndexAlloc>::allocate(index_alloc, cap);
             // Initialize to avoid undefined behavior when ctrl_ has stale "full" markers
-            std::memset(value_indices_, 0, cap * sizeof(uint32_t));
+            std::memset(value_indices_, 0, safe::checked_byte_size<uint32_t>(cap));
 
             // Reuse a value array reserved before the first bucket allocation. Otherwise emplace() after
             // reserve_values() would orphan that allocation when initialize() creates the first buckets.
@@ -1912,7 +1914,7 @@ private:
                 }
             }
         } else if constexpr (kUseFlat) {
-            std::memcpy(buckets_, other.buckets_, other.capacity_ * sizeof(detail::Bucket));
+            std::memcpy(buckets_, other.buckets_, safe::checked_byte_size<detail::Bucket>(other.capacity_));
             // Ensure values array is large enough
             if (other.size_ > values_capacity_) {
                 SlotAlloc slot_alloc(alloc_);
@@ -1924,8 +1926,8 @@ private:
                 AllocTraits::construct(alloc_, values_ + i, std::move(other.values_[i]));
             }
         } else {
-            std::memcpy(ctrl_, other.ctrl_, other.capacity_ + kGroupWidth + 1);
-            std::memcpy(value_indices_, other.value_indices_, other.capacity_ * sizeof(uint32_t));
+            std::memcpy(ctrl_, other.ctrl_, safe::checked_add_or_trap(safe::checked_add_or_trap(other.capacity_, kGroupWidth), 1));
+            std::memcpy(value_indices_, other.value_indices_, safe::checked_byte_size<uint32_t>(other.capacity_));
             // Ensure values array is large enough
             if (other.size_ > values_capacity_) {
                 SlotAlloc slot_alloc(alloc_);
@@ -2151,7 +2153,7 @@ private:
         if (DENSE_MAP_UNLIKELY(capacity_ == 0)) {
             initialize(kMinCapacity);
         } else if (DENSE_MAP_UNLIKELY(growth_left_ == 0)) {
-            rehash_impl(capacity_ * 2);
+            rehash_impl(safe::checked_mul_or_trap(capacity_, 2));
         }
 
         if constexpr (kUseInline) {
@@ -2280,7 +2282,7 @@ private:
         if (DENSE_MAP_UNLIKELY(capacity_ == 0)) {
             initialize(kMinCapacity);
         } else if (DENSE_MAP_UNLIKELY(growth_left_ == 0)) {
-            rehash_impl(capacity_ * 2);
+            rehash_impl(safe::checked_mul_or_trap(capacity_, 2));
         }
 
         if constexpr (kUseInline) {
@@ -2430,12 +2432,15 @@ private:
             CONTAINA_THROW_LENGTH_ERROR("dense_map::reserve_values: value capacity is too large");
         }
         size_t new_capacity = std::max(*growth_capacity, minimum_capacity);
+        (void)safe::checked_byte_size<value_type>(new_capacity);
         SlotAlloc slot_alloc(alloc_);
         value_type* new_values = std::allocator_traits<SlotAlloc>::allocate(slot_alloc, new_capacity);
 
         // Move existing values - use memcpy for trivially copyable types
         if constexpr (std::is_trivially_copyable_v<value_type>) {
-            std::memcpy(new_values, values_, size_ * sizeof(value_type));
+            if (size_ > 0) {
+                std::memcpy(new_values, values_, safe::checked_byte_size<value_type>(size_));
+            }
         } else {
             for (size_t i = 0; i < size_; ++i) {
                 AllocTraits::construct(alloc_, new_values + i, std::move(values_[i]));
@@ -2692,7 +2697,7 @@ private:
             // Allocate new buckets
             BucketAlloc bucket_alloc(alloc_);
             buckets_ = std::allocator_traits<BucketAlloc>::allocate(bucket_alloc, new_capacity);
-            std::memset(buckets_, 0, new_capacity * sizeof(detail::Bucket));
+            std::memset(buckets_, 0, safe::checked_byte_size<detail::Bucket>(new_capacity));
 
             // Allocate values array if not already allocated
             if (!values_) {
@@ -2751,15 +2756,17 @@ private:
 
             // Allocate new ctrl + indices
             CtrlAlloc ctrl_alloc(alloc_);
+            const size_t new_ctrl_len = safe::checked_add_or_trap(
+                safe::checked_add_or_trap(new_capacity, kGroupWidth), 1);
             ctrl_ = std::allocator_traits<CtrlAlloc>::allocate(
-                ctrl_alloc, new_capacity + kGroupWidth + 1);
+                ctrl_alloc, new_ctrl_len);
             std::memset(ctrl_, static_cast<int>(detail::kEmpty), new_capacity + kGroupWidth);
             ctrl_[new_capacity + kGroupWidth] = detail::kSentinel;
 
             IndexAlloc index_alloc(alloc_);
             value_indices_ = std::allocator_traits<IndexAlloc>::allocate(index_alloc, new_capacity);
             // Initialize to avoid undefined behavior when ctrl_ has stale "full" markers
-            std::memset(value_indices_, 0, new_capacity * sizeof(uint32_t));
+            std::memset(value_indices_, 0, safe::checked_byte_size<uint32_t>(new_capacity));
 
             capacity_ = new_capacity;
             size_ = 0;

@@ -28,6 +28,8 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "safecpp_containa.hpp"
+
 // SIMD detection
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -98,14 +100,34 @@ private:
     }
 
     [[nodiscard]] static constexpr size_type grow_capacity(size_type current_cap) noexcept {
-        return current_cap < 64 ? 64 : current_cap + current_cap / 2;
+        if (current_cap < 64) return 64;
+        constexpr size_type kMaxCap =
+            static_cast<size_type>(std::numeric_limits<difference_type>::max()) - (kAlignment - 1);
+        size_type next_cap = 0;
+        if (!safe::checked_add_size(current_cap, current_cap / 2, &next_cap) || next_cap > kMaxCap) {
+            return kMaxCap;
+        }
+        return next_cap;
     }
 
     [[nodiscard]] static bool* allocate_heap(size_type count) {
-        size_type bytes = count * sizeof(bool);
-        bytes = (bytes + kAlignment - 1) & ~(kAlignment - 1);
+        size_type bytes = 0;
+        if (!safe::checked_mul_size(count, sizeof(bool), &bytes)) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("boolean_vector: allocation size overflow");
+        }
+        size_type rounded = 0;
+        if (!safe::checked_add_size(bytes, kAlignment - 1, &rounded)) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("boolean_vector: aligned allocation size overflow");
+        }
+        bytes = rounded & ~(kAlignment - 1);
         void* ptr = std::aligned_alloc(kAlignment, bytes);
-        if (!ptr) throw std::bad_alloc();
+        if (!ptr) {
+#if defined(__cpp_exceptions)
+            throw std::bad_alloc();
+#else
+            safe::trap();
+#endif
+        }
         return static_cast<bool*>(ptr);
     }
 
@@ -114,10 +136,18 @@ private:
     }
 
     void grow_to_fit(size_type new_size) {
+        if (BOOLVEC_UNLIKELY(new_size > max_size())) {
+            CONTAINA_THROW_LENGTH_ERROR("boolean_vector: capacity exceeds max_size");
+        }
         if (BOOLVEC_UNLIKELY(new_size > _capacity)) {
             size_type new_cap = _capacity;
             while (new_cap < new_size) {
-                new_cap = grow_capacity(new_cap);
+                size_type next = grow_capacity(new_cap);
+                if (next <= new_cap) {
+                    new_cap = new_size;
+                    break;
+                }
+                new_cap = next;
             }
             reserve(new_cap);
         }
@@ -168,7 +198,7 @@ public:
                 _data = allocate_heap(_capacity);
             }
             _size = other._size;
-            std::memcpy(_data, other._data, _size * sizeof(bool));
+            std::memcpy(_data, other._data, safe::checked_byte_size<bool>(_size));
         }
     }
 
@@ -207,7 +237,7 @@ public:
             }
             _size = other._size;
             if (_size > 0) {
-                std::memcpy(_data, other._data, _size * sizeof(bool));
+                std::memcpy(_data, other._data, safe::checked_byte_size<bool>(_size));
             }
         }
         return *this;
@@ -344,14 +374,19 @@ public:
 
     [[nodiscard]] BOOLVEC_ALWAYS_INLINE bool empty() const noexcept { return _size == 0; }
     [[nodiscard]] BOOLVEC_ALWAYS_INLINE size_type size() const noexcept { return _size; }
-    [[nodiscard]] size_type max_size() const noexcept { return std::numeric_limits<size_type>::max(); }
+    [[nodiscard]] size_type max_size() const noexcept {
+        return static_cast<size_type>(std::numeric_limits<difference_type>::max()) - (kAlignment - 1);
+    }
     [[nodiscard]] BOOLVEC_ALWAYS_INLINE size_type capacity() const noexcept { return _capacity; }
 
     void reserve(size_type new_cap) {
+        if (BOOLVEC_UNLIKELY(new_cap > max_size())) {
+            CONTAINA_THROW_LENGTH_ERROR("boolean_vector: reserve exceeds max_size");
+        }
         if (new_cap > _capacity) {
             bool* new_data = allocate_heap(new_cap);
             if (_size > 0) {
-                std::memcpy(new_data, _data, _size * sizeof(bool));
+                std::memcpy(new_data, _data, safe::checked_byte_size<bool>(_size));
             }
             if (!is_sbo()) {
                 deallocate_heap(_data);
@@ -379,7 +414,7 @@ public:
             _capacity = kSBOCapacity;
         } else if (_size < _capacity && _size > kSBOCapacity) {
             bool* new_data = allocate_heap(_size);
-            std::memcpy(new_data, _data, _size * sizeof(bool));
+            std::memcpy(new_data, _data, safe::checked_byte_size<bool>(_size));
             deallocate_heap(_data);
             _data = new_data;
             _capacity = _size;
@@ -401,7 +436,7 @@ public:
         grow_to_fit(_size + 1);
 
         if (index < _size) {
-            std::memmove(_data + index + 1, _data + index, (_size - index) * sizeof(bool));
+            std::memmove(_data + index + 1, _data + index, safe::checked_byte_size<bool>(_size - index));
         }
 
         _data[index] = value;
@@ -415,14 +450,18 @@ public:
         size_type index = pos - _data;
         BOOLVEC_ASSERT(index <= _size, "insert position out of range");
 
-        grow_to_fit(_size + count);
+        size_type new_size = 0;
+        if (!safe::checked_add_size(_size, count, &new_size) || new_size > max_size()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("boolean_vector: insert size overflow");
+        }
+        grow_to_fit(new_size);
 
         if (index < _size) {
-            std::memmove(_data + index + count, _data + index, (_size - index) * sizeof(bool));
+            std::memmove(_data + index + count, _data + index, safe::checked_byte_size<bool>(_size - index));
         }
 
         std::memset(_data + index, value ? 1 : 0, count);
-        _size += count;
+        _size = new_size;
         return _data + index;
     }
 
@@ -448,7 +487,7 @@ public:
         BOOLVEC_ASSERT(index < _size, "erase position out of range");
 
         if (index + 1 < _size) {
-            std::memmove(_data + index, _data + index + 1, (_size - index - 1) * sizeof(bool));
+            std::memmove(_data + index, _data + index + 1, safe::checked_byte_size<bool>(_size - index - 1));
         }
         --_size;
         return _data + index;
@@ -460,7 +499,7 @@ public:
         if (count == 0) return _data + start;
 
         if (start + count < _size) {
-            std::memmove(_data + start, _data + start + count, (_size - start - count) * sizeof(bool));
+            std::memmove(_data + start, _data + start + count, safe::checked_byte_size<bool>(_size - start - count));
         }
         _size -= count;
         return _data + start;
@@ -703,7 +742,7 @@ public:
 
     [[nodiscard]] bool operator==(const boolean_vector& other) const noexcept {
         if (_size != other._size) return false;
-        return std::memcmp(_data, other._data, _size * sizeof(bool)) == 0;
+        return std::memcmp(_data, other._data, safe::checked_byte_size<bool>(_size)) == 0;
     }
 
     [[nodiscard]] bool operator!=(const boolean_vector& other) const noexcept {
@@ -712,7 +751,7 @@ public:
 
     [[nodiscard]] bool operator<(const boolean_vector& other) const noexcept {
         size_type min_size = std::min(_size, other._size);
-        int cmp = std::memcmp(_data, other._data, min_size * sizeof(bool));
+        int cmp = std::memcmp(_data, other._data, safe::checked_byte_size<bool>(min_size));
         if (cmp != 0) return cmp < 0;
         return _size < other._size;
     }

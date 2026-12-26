@@ -153,20 +153,25 @@ class devectra
         // Only shift if back has SIGNIFICANTLY more space than we need
         // This prevents shifting on every alternating push_front/push_back
         constexpr size_type kShiftThreshold = 4;
-        if (total_spare >= count && back_spare() >= count * kShiftThreshold) {
+        size_type shift_needed = 0;
+        if (total_spare >= count &&
+            safe::checked_mul_size(count, kShiftThreshold, &shift_needed) &&
+            back_spare() >= shift_needed) {
             // Shift elements to center (not all the way to back)
             // Leave some slack on both sides for future operations
-            size_type target_front = (total_spare + count) / 2;
+            size_type target_front = safe::checked_add_or_trap(total_spare, count) / 2;
             if (target_front < count) target_front = count;
             size_type new_offset = target_front;
-            if (new_offset + _size > _capacity) new_offset = _capacity - _size;
+            if (safe::checked_add_or_trap(new_offset, _size) > _capacity) {
+                new_offset = safe::checked_sub_or_trap(_capacity, _size);
+            }
 
             if (new_offset > _offset && _size > 0) {
                 // Shift right
                 T* src = data_start();
                 T* dst = _buffer + new_offset;
                 if constexpr (IsRelocatable<T>) {
-                    std::memmove(dst, src, _size * sizeof(T));
+                    std::memmove(dst, src, safe::checked_byte_size<T>(_size));
                 } else {
                     // Move from end to start to handle overlap
                     for (size_type i = _size; i > 0; --i) {
@@ -182,8 +187,14 @@ class devectra
         }
 
         // Grow and center elements - leave room for both front and back operations
-        size_type min_cap = safe::checked_add_or_trap(
-            safe::checked_add_or_trap(count, _size), count);  // Extra slack for back too
+        size_type required_cap = 0;
+        if (!safe::checked_add_size(count, _size, &required_cap) || required_cap > max_size()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("devectra: capacity overflow");
+        }
+        size_type min_cap = 0;
+        if (!safe::checked_add_size(required_cap, count, &min_cap) || min_cap > max_size()) {
+            min_cap = max_size();
+        }
         size_type new_cap = checked_grown_capacity(min_cap);
 
         T* new_buffer = AllocTraits::allocate(_alloc, new_cap);
@@ -219,11 +230,15 @@ class devectra
 
         // Only shift if front has SIGNIFICANTLY more space than we need
         constexpr size_type kShiftThreshold = 4;
-        if (total_spare >= count && front_spare() >= count * kShiftThreshold) {
+        size_type shift_needed = 0;
+        if (total_spare >= count &&
+            safe::checked_mul_size(count, kShiftThreshold, &shift_needed) &&
+            front_spare() >= shift_needed) {
             // Shift elements to center (not all the way to front)
-            size_type target_back = (total_spare + count) / 2;
+            size_type target_back = safe::checked_add_or_trap(total_spare, count) / 2;
             if (target_back < count) target_back = count;
-            size_type new_offset = _capacity - _size - target_back;
+            size_type new_offset = safe::checked_sub_or_trap(
+                safe::checked_sub_or_trap(_capacity, _size), target_back);
             if (new_offset > _offset) new_offset = _offset;  // Don't shift right
 
             if (new_offset < _offset && _size > 0) {
@@ -246,16 +261,22 @@ class devectra
         }
 
         // Grow and center elements - leave room for both front and back operations
-        size_type min_cap = safe::checked_add_or_trap(
-            safe::checked_add_or_trap(count, _size), count);  // Extra slack for front too
+        size_type required_cap = 0;
+        if (!safe::checked_add_size(count, _size, &required_cap) || required_cap > max_size()) [[unlikely]] {
+            CONTAINA_THROW_LENGTH_ERROR("devectra: capacity overflow");
+        }
+        size_type min_cap = 0;
+        if (!safe::checked_add_size(required_cap, count, &min_cap) || min_cap > max_size()) {
+            min_cap = max_size();
+        }
         size_type new_cap = checked_grown_capacity(min_cap);
 
         T* new_buffer = AllocTraits::allocate(_alloc, new_cap);
 
         // Center elements in new buffer
-        size_type new_offset = (new_cap - _size) / 2;
-        if (new_offset + _size + count > new_cap) {
-            new_offset = new_cap - _size - count;
+        size_type new_offset = safe::checked_sub_or_trap(new_cap, _size) / 2;
+        if (safe::checked_add_or_trap(safe::checked_add_or_trap(new_offset, _size), count) > new_cap) {
+            new_offset = safe::checked_sub_or_trap(safe::checked_sub_or_trap(new_cap, _size), count);
         }
 
         if (_size > 0) {
@@ -680,7 +701,7 @@ class devectra
         if (count > _size) {
             if (count > _capacity) {
                 grow(count);
-            } else if (_offset + count > _capacity) {
+            } else if (safe::checked_add_or_trap(_offset, count) > _capacity) {
                 // Need to shift left
                 make_room_back(count - _size);
             }
@@ -698,7 +719,7 @@ class devectra
         if (count > _size) {
             if (count > _capacity) {
                 grow(count);
-            } else if (_offset + count > _capacity) {
+            } else if (safe::checked_add_or_trap(_offset, count) > _capacity) {
                 make_room_back(count - _size);
             }
             T* old_end = data_end();
@@ -954,7 +975,7 @@ class devectra
                 T* src_end = data_end();
                 T* dst_end = src_end + 1;
                 if constexpr (IsRelocatable<T>) {
-                    std::memmove(pos_ptr + 1, pos_ptr, (_size - index) * sizeof(T));
+                    std::memmove(pos_ptr + 1, pos_ptr, safe::checked_byte_size<T>(_size - index));
                 } else {
                     for (T* p = src_end - 1; p >= pos_ptr; --p) {
                         new (p + 1) T(std::move(*p));
@@ -989,7 +1010,7 @@ class devectra
             T* pos_ptr = data_start() + index;
             if (index < _size) {
                 if constexpr (IsRelocatable<T>) {
-                    std::memmove(pos_ptr + 1, pos_ptr, (_size - index) * sizeof(T));
+                    std::memmove(pos_ptr + 1, pos_ptr, safe::checked_byte_size<T>(_size - index));
                 } else {
                     for (T* p = data_end() - 1; p >= pos_ptr; --p) {
                         new (p + 1) T(std::move(*p));
@@ -1013,7 +1034,7 @@ auto operator==(const devectra<T, Alloc>& lhs, const devectra<T, Alloc>& rhs) ->
     if (lhs.size() == 0) return true;
     // Use memcmp only for types with unique object representations (no padding)
     if constexpr (std::has_unique_object_representations_v<T>) {
-        return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
+        return std::memcmp(lhs.data(), rhs.data(), safe::checked_byte_size<T>(lhs.size())) == 0;
     } else {
         for (std::size_t i = 0; i < lhs.size(); ++i) {
             if (lhs[i] != rhs[i]) return false;
