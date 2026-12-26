@@ -935,13 +935,10 @@ template <typename T, std::size_t N>
 auto operator==(const static_vectra<T, N>& lhs, const static_vectra<T, N>& rhs) -> bool {
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
-    if constexpr (std::has_unique_object_representations_v<T>) {
+    if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
         return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
     } else {
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            if (lhs[i] != rhs[i]) return false;
-        }
-        return true;
+        return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }
 }
 
@@ -962,13 +959,10 @@ requires(N1 != N2)
 auto operator==(const static_vectra<T, N1>& lhs, const static_vectra<T, N2>& rhs) -> bool {
     if (lhs.size() != rhs.size()) return false;
     if (lhs.size() == 0) return true;
-    if constexpr (std::has_unique_object_representations_v<T>) {
+    if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T>) && std::has_unique_object_representations_v<T>) {
         return std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0;
     } else {
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            if (lhs[i] != rhs[i]) return false;
-        }
-        return true;
+        return std::equal(lhs.begin(), lhs.end(), rhs.begin());
     }
 }
 

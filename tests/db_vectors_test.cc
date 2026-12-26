@@ -915,5 +915,70 @@ TEST_CASE("db_vectors::self_append_and_self_append_masked") {
     }
 }
 
+namespace {
+
+struct IdOnlyRecord
+{
+    std::uint32_t id;
+    std::uint32_t meta;
+
+    friend constexpr auto operator==(const IdOnlyRecord& lhs, const IdOnlyRecord& rhs) noexcept -> bool {
+        return lhs.id == rhs.id;
+    }
+    friend constexpr auto operator<=>(const IdOnlyRecord& lhs, const IdOnlyRecord& rhs) noexcept
+      -> std::strong_ordering {
+        return lhs.id <=> rhs.id;
+    }
+};
+static_assert(std::is_trivially_copyable_v<IdOnlyRecord>);
+static_assert(std::has_unique_object_representations_v<IdOnlyRecord>);
+
+}  // namespace
+
+TEST_CASE("db_vectors::custom_equality_unique_object_repr") {
+    auto verify = []<typename Vec>(Vec& a, Vec& b, Vec& c) {
+        a.push_back(IdOnlyRecord{1U, 100U});
+        a.push_back(IdOnlyRecord{2U, 200U});
+        b.push_back(IdOnlyRecord{1U, 999U});
+        b.push_back(IdOnlyRecord{2U, 888U});
+        c.push_back(IdOnlyRecord{1U, 100U});
+        c.push_back(IdOnlyRecord{3U, 200U});
+
+        CHECK(a == b);
+        CHECK_FALSE(a != b);
+        CHECK((a <=> b) == std::strong_ordering::equal);
+
+        CHECK(a != c);
+        CHECK_FALSE(a == c);
+        CHECK((a <=> c) == std::strong_ordering::less);
+    };
+
+    {
+        pod_vectra<IdOnlyRecord> a, b, c;
+        verify(a, b, c);
+    }
+    {
+        std::array<std::byte, 4096> buf;
+        std::pmr::monotonic_buffer_resource mr(buf.data(), buf.size(), std::pmr::null_memory_resource());
+        arena_pod_vectra<IdOnlyRecord> a(&mr), b(&mr), c(&mr);
+        verify(a, b, c);
+    }
+    {
+        static_vectra<IdOnlyRecord, 4> a, b, c;
+        verify(a, b, c);
+
+        // Cross-size static_vectra operator==
+        static_vectra<IdOnlyRecord, 8> wide;
+        wide.push_back(IdOnlyRecord{1U, 777U});
+        wide.push_back(IdOnlyRecord{2U, 666U});
+        CHECK(a == wide);
+        CHECK_FALSE(c == wide);
+    }
+    {
+        small_vectra<IdOnlyRecord, 4> a, b, c;
+        verify(a, b, c);
+    }
+}
+
 // NOLINTEND
 }  // namespace stdb::container
