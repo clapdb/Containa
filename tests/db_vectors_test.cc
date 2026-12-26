@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <numeric>
@@ -977,6 +978,110 @@ TEST_CASE("db_vectors::custom_equality_unique_object_repr") {
     {
         small_vectra<IdOnlyRecord, 4> a, b, c;
         verify(a, b, c);
+    }
+}
+
+#if defined(__cpp_exceptions)
+namespace {
+
+class SparseDummyResource : public std::pmr::memory_resource
+{
+   public:
+    std::size_t alloc_calls = 0;
+
+   private:
+    alignas(64) std::byte _dummy[64]{};
+
+    void* do_allocate(std::size_t /*bytes*/, std::size_t /*alignment*/) override {
+        ++alloc_calls;
+        return _dummy;
+    }
+    void do_deallocate(void*, std::size_t, std::size_t) override {}
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+
+}  // namespace
+
+TEST_CASE("arena_pod_vectra::reject_push_and_emplace_at_max_size") {
+    SparseDummyResource sparse_mr;
+    constexpr auto kMax = arena_pod_vectra<unsigned char>::max_size();
+    auto v = arena_pod_vectra<unsigned char>::uninitialized(kMax, &sparse_mr);
+    REQUIRE_EQ(v.size(), kMax);
+    REQUIRE_EQ(v.capacity(), kMax);
+    const std::size_t allocs_before = sparse_mr.alloc_calls;
+
+    CHECK_THROWS_AS(v.push_back(static_cast<unsigned char>(1)), std::length_error);
+    CHECK_EQ(v.size(), kMax);
+    CHECK_EQ(sparse_mr.alloc_calls, allocs_before);
+
+    CHECK_THROWS_AS((void)v.emplace_back(static_cast<unsigned char>(2)), std::length_error);
+    CHECK_EQ(v.size(), kMax);
+    CHECK_EQ(sparse_mr.alloc_calls, allocs_before);
+
+    const unsigned char byte = 3;
+    CHECK_THROWS_AS(v.append(&byte, 1U), std::length_error);
+    CHECK_EQ(v.size(), kMax);
+}
+#endif
+
+TEST_CASE("db_vectors::simd_find_and_count_non_integral") {
+    // 4-byte float (12 elements >= 8 to exercise AVX2/SSE2 guard)
+    {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const std::array<float, 12> arr{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, -0.0f, +0.0f, nan, 1.f};
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), 1.f), 0U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), 1.f), 2U);
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), 8.f), 7U);
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), 9.f), arr.size());
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), 9.f), 0U);
+        // -0.0f == +0.0f under IEEE-754 scalar equality
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), +0.0f), 8U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), +0.0f), 2U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), -0.0f), 2U);
+        // NaN != NaN under IEEE-754 scalar equality
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), nan), arr.size());
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), nan), 0U);
+    }
+
+    // 8-byte double (8 elements >= 4)
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const std::array<double, 8> arr{1.0, 2.0, 3.0, 4.0, -0.0, +0.0, nan, 4.0};
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), 1.0), 0U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), 4.0), 2U);
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), +0.0), 4U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), +0.0), 2U);
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), nan), arr.size());
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), nan), 0U);
+    }
+
+    // 8-byte struct with custom operator== (IdOnlyRecord)
+    {
+        const std::array<IdOnlyRecord, 8> arr{
+          IdOnlyRecord{10U, 1U}, IdOnlyRecord{20U, 2U}, IdOnlyRecord{30U, 3U}, IdOnlyRecord{20U, 999U},
+          IdOnlyRecord{40U, 4U}, IdOnlyRecord{50U, 5U}, IdOnlyRecord{60U, 6U}, IdOnlyRecord{20U, 777U},
+        };
+        const IdOnlyRecord needle{20U, 0U};
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), needle), 1U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), needle), 3U);
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), IdOnlyRecord{99U, 1U}), arr.size());
+    }
+
+    // 4-byte struct with custom operator==
+    {
+        struct SmallIdRecord
+        {
+            std::uint16_t id;
+            std::uint16_t meta;
+            constexpr auto operator==(const SmallIdRecord& other) const noexcept -> bool { return id == other.id; }
+        };
+        static_assert(sizeof(SmallIdRecord) == 4);
+        const std::array<SmallIdRecord, 8> arr{
+          SmallIdRecord{1U, 10U}, SmallIdRecord{2U, 20U}, SmallIdRecord{3U, 30U}, SmallIdRecord{2U, 99U},
+          SmallIdRecord{4U, 40U}, SmallIdRecord{5U, 50U}, SmallIdRecord{6U, 60U}, SmallIdRecord{7U, 70U},
+        };
+        CHECK_EQ(simd::simd_find(arr.data(), arr.size(), SmallIdRecord{2U, 0U}), 1U);
+        CHECK_EQ(simd::simd_count(arr.data(), arr.size(), SmallIdRecord{2U, 0U}), 2U);
     }
 }
 

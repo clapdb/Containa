@@ -179,7 +179,8 @@ class small_vectra
         }
     }
 
-    [[nodiscard]] auto compute_next_capacity(size_type min_required = 0) const noexcept -> size_type {
+    [[nodiscard]] auto compute_next_capacity(size_type min_required = 0) const -> size_type {
+        check_max_size(min_required);
         const size_type cap = capacity();
         size_type next = (cap < N) ? (N * 2U) : (cap * 2U);
         if (next < min_required) {

@@ -122,7 +122,8 @@ class arena_pod_vectra
         return static_cast<T*>(p);
     }
 
-    [[nodiscard]] auto next_capacity(size_type min_required) const noexcept -> size_type {
+    [[nodiscard]] auto next_capacity(size_type min_required) const -> size_type {
+        check_max_size(min_required);
         size_type cap =
           load_cap() == 0 ? static_cast<size_type>(kMinInitialCap) : static_cast<size_type>(load_cap()) * 2U;
         if (cap < min_required) {
@@ -149,11 +150,13 @@ class arena_pod_vectra
     using slow_param_t = std::conditional_t<sizeof(T) <= 16, T, const T&>;
 
     [[gnu::noinline, gnu::cold]] void grow_and_push_back(slow_param_t value) {
-        const T saved = value;
         const size_type sz = load_size();
-        grow_to(next_capacity(sz + 1U));
+        const size_type new_size = sz + 1U;
+        check_max_size(new_size);
+        const T saved = value;
+        grow_to(next_capacity(new_size));
         _data[sz] = saved;
-        store_size(static_cast<std::uint32_t>(sz + 1U));
+        store_size(static_cast<std::uint32_t>(new_size));
     }
 
    public:
