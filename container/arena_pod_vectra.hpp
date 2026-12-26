@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -148,10 +149,11 @@ class arena_pod_vectra
     using slow_param_t = std::conditional_t<sizeof(T) <= 16, T, const T&>;
 
     [[gnu::noinline, gnu::cold]] void grow_and_push_back(slow_param_t value) {
-        const size_type min_cap = static_cast<size_type>(load_size()) + 1U;
-        grow_to(next_capacity(min_cap));
-        _data[load_size()] = value;
-        store_size(load_size() + 1U);
+        const T saved = value;
+        const size_type sz = load_size();
+        grow_to(next_capacity(sz + 1U));
+        _data[sz] = saved;
+        store_size(static_cast<std::uint32_t>(sz + 1U));
     }
 
    public:
@@ -417,7 +419,10 @@ class arena_pod_vectra
             : _owner(std::exchange(other._owner, nullptr)), _base(other._base), _cur(other._cur) {}
         ~AppendWriter() noexcept { commit(); }
 
-        [[gnu::always_inline]] void write_unchecked(const T& value) noexcept { *_cur++ = value; }
+        [[gnu::always_inline]] void write_unchecked(const T& value) noexcept {
+            *_cur = value;
+            ++_cur;
+        }
 
         // Branchless predicated store for selective filter/gather loops.
         // Caller must invoke write_if at most `max_additional` times.
@@ -453,9 +458,11 @@ class arena_pod_vectra
         }
 
         template <typename... Args>
-        [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept -> reference {
-            T* slot = _cur++;
+        [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept(
+          std::is_nothrow_constructible_v<T, Args...>) -> reference {
+            T* slot = _cur;
             new (slot) T(std::forward<Args>(args)...);
+            ++_cur;
             return *slot;
         }
 
@@ -546,12 +553,23 @@ class arena_pod_vectra
 
     void append(const T* src, size_type count) {
         if (count == 0) return;
-        const size_type new_size = safe::checked_add_or_trap(load_size(), count);
+        const size_type old_size = load_size();
+        const size_type new_size = safe::checked_add_or_trap(old_size, count);
         check_max_size(new_size);
+        const std::less<const T*> less{};
+        const bool aliased = (old_size > 0) && !less(src, _data) && less(src, _data + old_size);
+        const difference_type offset = aliased ? (src - _data) : 0;
         if (new_size > load_cap()) {
             grow_to(next_capacity(new_size));
+            if (aliased) {
+                src = _data + offset;
+            }
         }
-        std::memcpy(_data + load_size(), src, count * sizeof(T));
+        if (aliased) {
+            std::memmove(_data + old_size, src, count * sizeof(T));
+        } else {
+            std::memcpy(_data + old_size, src, count * sizeof(T));
+        }
         store_size(static_cast<std::uint32_t>(new_size));
     }
 
@@ -560,7 +578,16 @@ class arena_pod_vectra
     requires(std::is_same_v<T, std::uint32_t>)
     {
         if (n_bits == 0) return;
+        const size_type old_size = load_size();
+        const auto* const old_bytes = reinterpret_cast<const std::uint8_t*>(_data);
+        const std::less<const std::uint8_t*> less_b{};
+        const bool mask_aliased =
+          (old_size > 0) && !less_b(bitmask, old_bytes) && less_b(bitmask, old_bytes + old_size * sizeof(T));
+        const std::ptrdiff_t mask_offset = mask_aliased ? (bitmask - old_bytes) : 0;
         auto w = begin_append_simd(n_bits);
+        if (mask_aliased) {
+            bitmask = reinterpret_cast<const std::uint8_t*>(_data) + mask_offset;
+        }
         const size_type full_bytes = n_bits >> 3U;
 #if defined(__AVX2__)
         __m256i vbase = _mm256_set1_epi32(static_cast<int>(base_idx));
@@ -585,7 +612,22 @@ class arena_pod_vectra
     // Filter `src[0..count)` by a packed LSB-first bitmask using AVX2 compress-stores (4B/8B) or branchless write_if.
     void append_masked(const T* src, const std::uint8_t* bitmask, size_type count) {
         if (count == 0) return;
+        const size_type old_size = load_size();
+        const std::less<const T*> less_t{};
+        const bool src_aliased = (old_size > 0) && !less_t(src, _data) && less_t(src, _data + old_size);
+        const difference_type src_offset = src_aliased ? (src - _data) : 0;
+        const auto* const old_bytes = reinterpret_cast<const std::uint8_t*>(_data);
+        const std::less<const std::uint8_t*> less_b{};
+        const bool mask_aliased =
+          (old_size > 0) && !less_b(bitmask, old_bytes) && less_b(bitmask, old_bytes + old_size * sizeof(T));
+        const std::ptrdiff_t mask_offset = mask_aliased ? (bitmask - old_bytes) : 0;
         auto w = begin_append_simd(count);
+        if (src_aliased) {
+            src = _data + src_offset;
+        }
+        if (mask_aliased) {
+            bitmask = reinterpret_cast<const std::uint8_t*>(_data) + mask_offset;
+        }
         const size_type full_bytes = count >> 3U;
         size_type i = 0;
         if constexpr (sizeof(T) == 4) {

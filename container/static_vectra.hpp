@@ -497,7 +497,8 @@ class static_vectra
         ~AppendWriter() noexcept { commit(); }
 
         [[gnu::always_inline]] void write_unchecked(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
-            copy_cref(_cur++, value);
+            copy_cref(_cur, value);
+            ++_cur;
         }
 
         // Branchless predicated store for selective filter/gather loops (requires trivially copyable T).
@@ -512,30 +513,69 @@ class static_vectra
         [[gnu::always_inline]] void write_masked8(const T* src, std::uint8_t mask) noexcept
         requires(sizeof(T) == 4 && std::is_trivially_copyable_v<T>)
         {
-            _cur += simd::compress_store8(_cur, src, mask);
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 8U) {
+                if (static_cast<size_type>(end - _cur) >= 8U) [[likely]] {
+                    _cur += simd::compress_store8(_cur, src, mask);
+                    return;
+                }
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = src[lane];
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_masked8_iota(std::uint32_t base_idx, std::uint8_t mask) noexcept
         requires(std::is_same_v<T, std::uint32_t>)
         {
-            _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 8U) {
+                if (static_cast<size_type>(end - _cur) >= 8U) [[likely]] {
+                    _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+                    return;
+                }
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = base_idx + lane;
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_masked4(const T* src, std::uint8_t mask) noexcept
         requires(sizeof(T) == 8 && std::is_trivially_copyable_v<T>)
         {
-            _cur += simd::compress_store4(_cur, src, mask);
+            T* const end = _owner->data_ptr() + N;
+            if constexpr (N >= 4U) {
+                if (static_cast<size_type>(end - _cur) >= 4U) [[likely]] {
+                    _cur += simd::compress_store4(_cur, src, mask);
+                    return;
+                }
+            }
+            const std::uint8_t m = mask & 0x0FU;
+            for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+                if ((m & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < end);
+                    *_cur++ = src[lane];
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_unchecked(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
-            copy_value(_cur++, std::move(value));
+            copy_value(_cur, std::move(value));
+            ++_cur;
         }
 
         template <typename... Args>
         [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept(
           std::is_nothrow_constructible_v<T, Args...>) -> reference {
-            T* slot = _cur++;
+            T* slot = _cur;
             new (slot) T(std::forward<Args>(args)...);
+            ++_cur;
             return *slot;
         }
 

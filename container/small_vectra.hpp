@@ -811,15 +811,20 @@ class small_vectra
     class AppendWriter
     {
        public:
-        AppendWriter(small_vectra* owner, T* base) noexcept : _owner(owner), _base(base), _cur(base) {}
+        AppendWriter(small_vectra* owner, T* base, T* cap_end) noexcept
+            : _owner(owner), _base(base), _cur(base), _cap_end(cap_end) {}
         AppendWriter(const AppendWriter&) = delete;
         auto operator=(const AppendWriter&) -> AppendWriter& = delete;
         AppendWriter(AppendWriter&& other) noexcept
-            : _owner(std::exchange(other._owner, nullptr)), _base(other._base), _cur(other._cur) {}
+            : _owner(std::exchange(other._owner, nullptr)),
+              _base(other._base),
+              _cur(other._cur),
+              _cap_end(other._cap_end) {}
         ~AppendWriter() noexcept { commit(); }
 
         [[gnu::always_inline]] void write_unchecked(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
-            copy_cref(_cur++, value);
+            copy_cref(_cur, value);
+            ++_cur;
         }
 
         // Branchless predicated store for selective filter/gather loops (requires trivially copyable T).
@@ -833,30 +838,60 @@ class small_vectra
         [[gnu::always_inline]] void write_masked8(const T* src, std::uint8_t mask) noexcept
         requires(sizeof(T) == 4 && std::is_trivially_copyable_v<T>)
         {
-            _cur += simd::compress_store8(_cur, src, mask);
+            if (static_cast<size_type>(_cap_end - _cur) >= 8U) [[likely]] {
+                _cur += simd::compress_store8(_cur, src, mask);
+                return;
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < _cap_end);
+                    *_cur++ = src[lane];
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_masked8_iota(std::uint32_t base_idx, std::uint8_t mask) noexcept
         requires(std::is_same_v<T, std::uint32_t>)
         {
-            _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+            if (static_cast<size_type>(_cap_end - _cur) >= 8U) [[likely]] {
+                _cur += simd::compress_store8_iota(_cur, base_idx, mask);
+                return;
+            }
+            for (std::uint32_t lane = 0; lane < 8U; ++lane) {
+                if ((mask & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < _cap_end);
+                    *_cur++ = base_idx + lane;
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_masked4(const T* src, std::uint8_t mask) noexcept
         requires(sizeof(T) == 8 && std::is_trivially_copyable_v<T>)
         {
-            _cur += simd::compress_store4(_cur, src, mask);
+            if (static_cast<size_type>(_cap_end - _cur) >= 4U) [[likely]] {
+                _cur += simd::compress_store4(_cur, src, mask);
+                return;
+            }
+            const std::uint8_t m = mask & 0x0FU;
+            for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+                if ((m & (1U << lane)) != 0U) {
+                    CONTAINA_CHECK(_cur < _cap_end);
+                    *_cur++ = src[lane];
+                }
+            }
         }
 
         [[gnu::always_inline]] void write_unchecked(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
-            copy_value(_cur++, std::move(value));
+            copy_value(_cur, std::move(value));
+            ++_cur;
         }
 
         template <typename... Args>
         [[gnu::always_inline]] auto emplace_unchecked(Args&&... args) noexcept(
           std::is_nothrow_constructible_v<T, Args...>) -> reference {
-            T* slot = _cur++;
+            T* slot = _cur;
             new (slot) T(std::forward<Args>(args)...);
+            ++_cur;
             return *slot;
         }
 
@@ -876,6 +911,7 @@ class small_vectra
         small_vectra* _owner;
         T* _base;
         T* _cur;
+        T* _cap_end;
     };
 
     [[nodiscard, gnu::always_inline]] auto begin_append(size_type max_additional) -> AppendWriter {
@@ -885,7 +921,8 @@ class small_vectra
         if (needed > capacity()) [[unlikely]] {
             grow_buffer(compute_next_capacity(needed));
         }
-        return AppendWriter(this, raw_data() + old_size);
+        T* const d = raw_data();
+        return AppendWriter(this, d + old_size, d + capacity());
     }
 
     // Reserve max_additional plus 32B SIMD store slack for write_masked8/write_masked4
@@ -900,7 +937,8 @@ class small_vectra
         if (needed > capacity()) [[unlikely]] {
             grow_buffer(compute_next_capacity(needed));
         }
-        return AppendWriter(this, raw_data() + old_size);
+        T* const d = raw_data();
+        return AppendWriter(this, d + old_size, d + capacity());
     }
 
     // Non-allocating inline push (returns false if inline buffer is full or already on heap)
@@ -1037,7 +1075,7 @@ class small_vectra
         }
     }
 
-    // Batch append for trivially copyable types
+    // Batch append for trivially copyable types (safe when src aliases elements of *this)
     void append(const T* src, size_type count)
     requires(std::is_trivially_copyable_v<T>)
     {
@@ -1045,10 +1083,21 @@ class small_vectra
         const size_type old_size = size();
         const size_type new_size = safe::checked_add_or_trap(old_size, count);
         check_max_size(new_size);
+        const T* const old_data = raw_data();
+        const std::less<const T*> less{};
+        const bool aliased = (old_size > 0) && !less(src, old_data) && less(src, old_data + old_size);
+        const difference_type offset = aliased ? (src - old_data) : 0;
         if (new_size > capacity()) {
             grow_buffer(compute_next_capacity(new_size));
+            if (aliased) {
+                src = raw_data() + offset;
+            }
         }
-        std::memcpy(raw_data() + old_size, src, count * sizeof(T));
+        if (aliased) {
+            std::memmove(raw_data() + old_size, src, count * sizeof(T));
+        } else {
+            std::memcpy(raw_data() + old_size, src, count * sizeof(T));
+        }
         store_sf(pack_size_flag(static_cast<std::uint32_t>(new_size), is_heap()));
     }
 

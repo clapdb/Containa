@@ -21,6 +21,7 @@
 #include <memory>
 #include <memory_resource>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -493,6 +494,425 @@ TEST_CASE("db_vectors::append_indices_from_bitmask_and_append_masked") {
     CHECK_EQ(big_u8.count(42), expected);
     CHECK_EQ(static_cast<std::size_t>(big_u8.find(42) - big_u8.begin()), 0U);
     CHECK_EQ(big_u8.find(99), big_u8.end());
+}
+
+TEST_CASE("static_vectra::append_writer_write_masked_bounds") {
+    // N = 1 (< 8): must not read past active lanes or write past static storage under ASan
+    {
+        static_vectra<std::uint32_t, 1> v;
+        const std::array<std::uint32_t, 1> src1{42U};
+        {
+            auto w = v.begin_append(1);
+            w.write_masked8(src1.data(), 0x01U);
+        }
+        REQUIRE_EQ(v.size(), 1U);
+        CHECK_EQ(v[0], 42U);
+
+        v.clear();
+        {
+            auto w = v.begin_append(1);
+            w.write_masked8_iota(77U, 0x01U);
+        }
+        REQUIRE_EQ(v.size(), 1U);
+        CHECK_EQ(v[0], 77U);
+    }
+
+    // N = 7 (< 8): partial masks across all 8 lanes
+    {
+        static_vectra<std::uint32_t, 7> v;
+        const std::array<std::uint32_t, 8> src{10, 20, 30, 40, 50, 60, 70, 80};
+        {
+            auto w = v.begin_append(7);
+            w.write_masked8(src.data(), 0b10101010U);  // 4 elements: 20, 40, 60, 80
+            w.write_masked8_iota(100U, 0b00010101U);   // 3 elements: 100, 102, 104
+        }
+        REQUIRE_EQ(v.size(), 7U);
+        const std::array<std::uint32_t, 7> expected{20, 40, 60, 80, 100, 102, 104};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(v[i], expected[i]);
+        }
+    }
+
+    // N = 9 (>= 8): exercises both AVX2 fast path (remaining >= 8) and scalar fallback (remaining < 8)
+    {
+        static_vectra<std::uint32_t, 9> v;
+        const std::array<std::uint32_t, 8> src{1, 2, 3, 4, 5, 6, 7, 8};
+        {
+            auto w = v.begin_append(9);
+            w.write_unchecked(99U);                    // remaining == 8 -> SIMD fast path allowed
+            w.write_masked8(src.data(), 0b00001111U);  // writes 4 -> remaining == 4 -> next must use scalar fallback
+            w.write_masked8_iota(200U, 0b11000011U);   // writes 4 -> fills to 9 exactly
+        }
+        REQUIRE_EQ(v.size(), 9U);
+        const std::array<std::uint32_t, 9> expected{99, 1, 2, 3, 4, 200, 201, 206, 207};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(v[i], expected[i]);
+        }
+    }
+
+    // 64-bit write_masked4 with N = 2 (< 4) and N = 5 (>= 4, crossing remaining < 4 boundary)
+    {
+        static_vectra<std::uint64_t, 2> v2;
+        const std::array<std::uint64_t, 4> src4{11ULL, 22ULL, 33ULL, 44ULL};
+        {
+            auto w = v2.begin_append(2);
+            w.write_masked4(src4.data(), 0b1010U);  // 22, 44
+        }
+        REQUIRE_EQ(v2.size(), 2U);
+        CHECK_EQ(v2[0], 22ULL);
+        CHECK_EQ(v2[1], 44ULL);
+
+        static_vectra<std::uint64_t, 5> v5;
+        {
+            auto w = v5.begin_append(5);
+            w.write_unchecked(100ULL);              // remaining == 4 -> SIMD fast path allowed
+            w.write_masked4(src4.data(), 0b0101U);  // writes 2 (11, 33) -> remaining == 2 -> scalar fallback
+            w.write_masked4(src4.data(), 0b1010U);  // writes 2 (22, 44) -> fills to 5
+        }
+        REQUIRE_EQ(v5.size(), 5U);
+        const std::array<std::uint64_t, 5> expected{100ULL, 11ULL, 33ULL, 22ULL, 44ULL};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(v5[i], expected[i]);
+        }
+    }
+
+    // small_vectra::AppendWriter inline-mode bounded write_masked* without begin_append_simd
+    {
+        small_vectra<std::uint32_t, 4> sv32;
+        const std::array<std::uint32_t, 8> src8{10, 20, 30, 40, 50, 60, 70, 80};
+        {
+            auto w = sv32.begin_append(4);
+            w.write_masked8(src8.data(), 0b00000101U);  // 10, 30
+            w.write_masked8_iota(500U, 0b10000001U);    // 500, 507
+        }
+        CHECK(sv32.is_small());
+        REQUIRE_EQ(sv32.size(), 4U);
+        CHECK_EQ(sv32[0], 10U);
+        CHECK_EQ(sv32[1], 30U);
+        CHECK_EQ(sv32[2], 500U);
+        CHECK_EQ(sv32[3], 507U);
+
+        small_vectra<std::uint64_t, 2> sv64;
+        const std::array<std::uint64_t, 4> src4{111ULL, 222ULL, 333ULL, 444ULL};
+        {
+            auto w = sv64.begin_append(2);
+            w.write_masked4(src4.data(), 0b1001U);  // 111, 444
+        }
+        CHECK(sv64.is_small());
+        REQUIRE_EQ(sv64.size(), 2U);
+        CHECK_EQ(sv64[0], 111ULL);
+        CHECK_EQ(sv64[1], 444ULL);
+    }
+}
+
+TEST_CASE("pod_vectra::aliased_push_back_large_record") {
+    auto verify = []<typename Vec>(Vec& v) {
+        v.push_back(Record24{1, 2, 3});
+        v.push_back(Record24{4, 5, 6});
+        std::vector<Record24> expected{{1, 2, 3}, {4, 5, 6}};
+
+        // Drive multiple full-capacity reallocations pushing both v[0] and v.back()
+        for (std::size_t step = 0; step < 64; ++step) {
+            if ((step & 1U) == 0U) {
+                const Record24 snap = v[0];
+                v.push_back(v[0]);
+                expected.push_back(snap);
+            } else {
+                const Record24 snap = v.back();
+                v.push_back(v.back());
+                expected.push_back(snap);
+            }
+            v.back().c += step + 1U;
+            expected.back().c += step + 1U;
+        }
+        REQUIRE_EQ(v.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK_EQ(v[i], expected[i]);
+        }
+    };
+
+    pod_vectra<Record24> default_aligned;
+    verify(default_aligned);
+
+    pod_vectra<Record24, 0, 64> over_aligned;
+    verify(over_aligned);
+    CHECK_EQ(reinterpret_cast<std::uintptr_t>(over_aligned.data()) % 64U, 0U);
+
+    small_vectra<Record24, 2> small_rec;
+    verify(small_rec);
+
+    std::array<std::byte, 32 * 1024> arena_buf;
+    std::pmr::monotonic_buffer_resource mr(arena_buf.data(), arena_buf.size(), std::pmr::null_memory_resource());
+    arena_pod_vectra<Record24> arena_rec(&mr);
+    verify(arena_rec);
+}
+
+#if defined(__cpp_exceptions)
+namespace {
+
+struct ThrowingTracked
+{
+    inline static int live_count = 0;
+    inline static int ctor_count = 0;
+    inline static int dtor_count = 0;
+    inline static int throw_on_ctor = -1;
+
+    int value;
+
+    static void reset(int fail_at) noexcept {
+        live_count = 0;
+        ctor_count = 0;
+        dtor_count = 0;
+        throw_on_ctor = fail_at;
+    }
+
+    explicit ThrowingTracked(int v) : value(v) {
+        if (ctor_count == throw_on_ctor) {
+            throw std::runtime_error("emplace boom");
+        }
+        ++ctor_count;
+        ++live_count;
+    }
+
+    ThrowingTracked(const ThrowingTracked& other) : value(other.value) {
+        if (ctor_count == throw_on_ctor) {
+            throw std::runtime_error("copy boom");
+        }
+        ++ctor_count;
+        ++live_count;
+    }
+
+    ThrowingTracked(ThrowingTracked&& other) : value(other.value) {
+        if (ctor_count == throw_on_ctor) {
+            throw std::runtime_error("move boom");
+        }
+        other.value = -1;
+        ++ctor_count;
+        ++live_count;
+    }
+
+    auto operator=(const ThrowingTracked&) -> ThrowingTracked& = default;
+    auto operator=(ThrowingTracked&&) noexcept -> ThrowingTracked& = default;
+
+    ~ThrowingTracked() {
+        --live_count;
+        ++dtor_count;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("db_vectors::append_writer_exception_safety") {
+    auto test_container = []<typename Vec>() {
+        // 1. Throwing copy in write_unchecked(const T&)
+        ThrowingTracked::reset(3);  // 1 source + 2 copies succeed, 3rd copy throws
+        {
+            ThrowingTracked src(10);
+            Vec v;
+            bool threw = false;
+            try {
+                auto w = v.begin_append(5);
+                w.write_unchecked(src);
+                w.write_unchecked(src);
+                w.write_unchecked(src);  // throws before advancing _cur
+                w.write_unchecked(src);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            REQUIRE_EQ(v.size(), 2U);
+            CHECK_EQ(v[0].value, 10);
+            CHECK_EQ(v[1].value, 10);
+            CHECK_EQ(ThrowingTracked::live_count, 3);  // src + 2 elements
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // 2. Throwing move in write_unchecked(T&&)
+        ThrowingTracked::reset(-1);
+        {
+            ThrowingTracked s1(101);
+            ThrowingTracked s2(102);
+            ThrowingTracked s3(103);
+            ThrowingTracked::throw_on_ctor = 5;  // 3 sources + 2 moves succeed, 3rd move throws
+            Vec v;
+            bool threw = false;
+            try {
+                auto w = v.begin_append(4);
+                w.write_unchecked(std::move(s1));
+                w.write_unchecked(std::move(s2));
+                w.write_unchecked(std::move(s3));  // throws before advancing _cur
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            REQUIRE_EQ(v.size(), 2U);
+            CHECK_EQ(v[0].value, 101);
+            CHECK_EQ(v[1].value, 102);
+            CHECK_EQ(ThrowingTracked::live_count, 5);  // s1, s2, s3 + 2 elements
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+
+        // 3. Throwing emplace_unchecked(Args&&...)
+        ThrowingTracked::reset(2);  // 2 emplaces succeed, 3rd throws
+        {
+            Vec v;
+            bool threw = false;
+            try {
+                auto w = v.begin_append(6);
+                w.emplace_unchecked(11);
+                w.emplace_unchecked(22);
+                w.emplace_unchecked(33);  // throws before advancing _cur
+                w.emplace_unchecked(44);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            REQUIRE_EQ(v.size(), 2U);
+            CHECK_EQ(v[0].value, 11);
+            CHECK_EQ(v[1].value, 22);
+            CHECK_EQ(ThrowingTracked::live_count, 2);
+        }
+        CHECK_EQ(ThrowingTracked::live_count, 0);
+        CHECK_EQ(ThrowingTracked::ctor_count, ThrowingTracked::dtor_count);
+    };
+
+    test_container.template operator()<static_vectra<ThrowingTracked, 8>>();
+    test_container.template operator()<small_vectra<ThrowingTracked, 8>>();  // inline mode
+    test_container.template operator()<small_vectra<ThrowingTracked, 2>>();  // heap promotion via begin_append
+}
+#endif
+
+TEST_CASE("db_vectors::self_append_and_self_append_masked") {
+    // 1. pod_vectra<int> growing and non-growing self-append (full and subslice)
+    {
+        pod_vectra<int> v{1, 2, 3, 4};
+        v.shrink_to_fit();
+        CHECK_EQ(v.capacity(), 4U);
+        v.append(v.data(), v.size());  // triggers growth
+        REQUIRE_EQ(v.size(), 8U);
+        const std::array<int, 8> exp1{1, 2, 3, 4, 1, 2, 3, 4};
+        for (std::size_t i = 0; i < exp1.size(); ++i) CHECK_EQ(v[i], exp1[i]);
+
+        v.shrink_to_fit();
+        v.append(v.data() + 1, v.size() - 1);  // triggers growth with offset > 0
+        REQUIRE_EQ(v.size(), 15U);
+        const std::array<int, 15> exp2{1, 2, 3, 4, 1, 2, 3, 4, 2, 3, 4, 1, 2, 3, 4};
+        for (std::size_t i = 0; i < exp2.size(); ++i) CHECK_EQ(v[i], exp2[i]);
+
+        // Non-growing self-append
+        v.reserve(64);
+        v.append(v.data() + 2, 4);
+        REQUIRE_EQ(v.size(), 19U);
+        CHECK_EQ(v[15], 3);
+        CHECK_EQ(v[16], 4);
+        CHECK_EQ(v[17], 1);
+        CHECK_EQ(v[18], 2);
+    }
+
+    // 2. pod_vectra<Record24> (default & over-aligned 64B) self-append across growth
+    {
+        auto test_rec = []<typename Vec>(Vec& v) {
+            for (std::uint64_t i = 0; i < 4; ++i) {
+                v.push_back(Record24{i, i * 10ULL, i * 100ULL});
+            }
+            v.shrink_to_fit();
+            v.append(v.data(), v.size());
+            REQUIRE_EQ(v.size(), 8U);
+            for (std::size_t i = 0; i < 4; ++i) CHECK_EQ(v[i + 4], v[i]);
+
+            v.shrink_to_fit();
+            v.append(v.data() + 1, v.size() - 1);
+            REQUIRE_EQ(v.size(), 15U);
+            for (std::size_t i = 0; i < 7; ++i) CHECK_EQ(v[8 + i], v[1 + i]);
+        };
+        pod_vectra<Record24> p1;
+        test_rec(p1);
+        pod_vectra<Record24, 0, 64> p2;
+        test_rec(p2);
+    }
+
+    // 3. small_vectra<int, 4> inline non-growing, inline->heap, and heap->heap self-append
+    {
+        small_vectra<int, 4> sv{10, 20};
+        CHECK(sv.is_small());
+        sv.append(sv.data(), sv.size());  // non-growing inline self-append -> {10, 20, 10, 20}
+        CHECK(sv.is_small());
+        REQUIRE_EQ(sv.size(), 4U);
+        CHECK_EQ(sv[2], 10);
+        CHECK_EQ(sv[3], 20);
+
+        sv.append(sv.data(), sv.size());  // inline -> heap transition!
+        CHECK_FALSE(sv.is_small());
+        REQUIRE_EQ(sv.size(), 8U);
+        for (std::size_t i = 0; i < 4; ++i) CHECK_EQ(sv[4 + i], sv[i]);
+
+        sv.shrink_to_fit();
+        CHECK_EQ(sv.capacity(), 8U);
+        sv.append(sv.data() + 1, sv.size() - 1);  // heap -> heap transition with subslice!
+        REQUIRE_EQ(sv.size(), 15U);
+        for (std::size_t i = 0; i < 7; ++i) CHECK_EQ(sv[8 + i], sv[1 + i]);
+    }
+
+    // 4. pod_vectra::append_masked & arena_pod_vectra self-append_masked (and byte-aliased bitmask)
+    {
+        pod_vectra<std::uint32_t> v32;
+        for (std::uint32_t i = 0; i < 19U; ++i) v32.push_back(i + 1U);
+        v32.shrink_to_fit();
+        const std::array<std::uint8_t, 3> mask{0b10101010U, 0b01010101U, 0b00000111U};
+        v32.append_masked(v32.data(), mask.data(), v32.size());
+
+        std::vector<std::uint32_t> expected;
+        for (std::uint32_t i = 0; i < 19U; ++i) expected.push_back(i + 1U);
+        for (std::uint32_t i = 0; i < 19U; ++i) {
+            if (((mask[i >> 3U] >> (i & 7U)) & 1U) != 0U) expected.push_back(i + 1U);
+        }
+        REQUIRE_EQ(v32.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) CHECK_EQ(v32[i], expected[i]);
+
+        // Byte-aliased bitmask living inside pod_vectra itself during reallocation
+        pod_vectra<std::uint32_t> bm_self;
+        bm_self.push_back(0x000000A5U);  // bits 0,2,5,7 set in byte 0
+        bm_self.shrink_to_fit();
+        bm_self.append_indices_from_bitmask(reinterpret_cast<const std::uint8_t*>(bm_self.data()), 8U, 100U);
+        REQUIRE_EQ(bm_self.size(), 5U);
+        CHECK_EQ(bm_self[1], 100U);
+        CHECK_EQ(bm_self[2], 102U);
+        CHECK_EQ(bm_self[3], 105U);
+        CHECK_EQ(bm_self[4], 107U);
+
+        // 8-byte pod_vectra::append_masked self-append
+        pod_vectra<std::uint64_t> v64;
+        for (std::uint64_t i = 0; i < 11ULL; ++i) v64.push_back(i * 10ULL + 1ULL);
+        v64.shrink_to_fit();
+        const std::array<std::uint8_t, 2> mask64{0b11001010U, 0b00000101U};
+        v64.append_masked(v64.data() + 1, mask64.data(), 10U);
+        std::vector<std::uint64_t> exp64;
+        for (std::uint64_t i = 0; i < 11ULL; ++i) exp64.push_back(i * 10ULL + 1ULL);
+        for (std::size_t i = 0; i < 10U; ++i) {
+            if (((mask64[i >> 3U] >> (i & 7U)) & 1U) != 0U) exp64.push_back((i + 1U) * 10ULL + 1ULL);
+        }
+        REQUIRE_EQ(v64.size(), exp64.size());
+        for (std::size_t i = 0; i < exp64.size(); ++i) CHECK_EQ(v64[i], exp64[i]);
+
+        // arena_pod_vectra self-append and self-append_masked
+        std::array<std::byte, 16 * 1024> arena_buf;
+        std::pmr::monotonic_buffer_resource mr(arena_buf.data(), arena_buf.size(), std::pmr::null_memory_resource());
+        arena_pod_vectra<std::uint32_t> av(&mr);
+        for (std::uint32_t i = 0; i < 9U; ++i) av.push_back(i + 10U);
+        av.append(av.data(), av.size());
+        REQUIRE_EQ(av.size(), 18U);
+        for (std::size_t i = 0; i < 9U; ++i) CHECK_EQ(av[9 + i], av[i]);
+        const std::array<std::uint8_t, 2> av_mask{0b01010101U, 0b00000001U};
+        av.append_masked(av.data(), av_mask.data(), 9U);
+        REQUIRE_EQ(av.size(), 23U);
+        CHECK_EQ(av[18], 10U);
+        CHECK_EQ(av[19], 12U);
+        CHECK_EQ(av[20], 14U);
+        CHECK_EQ(av[21], 16U);
+        CHECK_EQ(av[22], 18U);
+    }
 }
 
 // NOLINTEND
